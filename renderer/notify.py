@@ -51,11 +51,14 @@ def build_payload(env) -> dict:
     if result == "success" and (not out_id or reason != "ok"):
         conclusion, reason = "failure", "unexpected"  # success must carry a verified output
     request_id = env.get("REQUEST_ID", "") or request_id_from_title(env.get("RUN_TITLE", ""))
+    source = env.get("CALLBACK_SOURCE", "notify")  # "reporter" = render-cancelled.yml
+    if source not in ("notify", "reporter"):
+        raise ValueError("CALLBACK_SOURCE invalid")
     if not ID_RE.match(request_id):
         raise ValueError("REQUEST_ID invalid")
     return {"request_id": request_id, "run_id": int(env.get("TARGET_RUN_ID") or env["GITHUB_RUN_ID"]),
             "run_attempt": int(env.get("TARGET_RUN_ATTEMPT") or env.get("GITHUB_RUN_ATTEMPT", "1")), "conclusion": conclusion,
-            "reason": reason, "output_file_id": out_id if conclusion == "success" else "",
+            "reason": reason, "source": source, "output_file_id": out_id if conclusion == "success" else "",
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
