@@ -22,6 +22,7 @@
 # delay/padding and missing VBR headers do not cause false rejections.
 set -euo pipefail
 umask 077
+export LC_ALL=C
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -34,9 +35,12 @@ case "${FPS:-}" in 24|30) ;; *) fail "unsupported fps" ;; esac
 [[ "${DURATION:-}" =~ ^[1-9][0-9]?$ ]] && (( DURATION <= 60 )) || fail "duration must be 1-60"
 
 # ---- 2. Require secrets (never printed); fail closed if absent ----
-[[ "${GDRIVE_CLIENT_ID:-}" =~ ^[A-Za-z0-9._-]{10,200}$ ]] || fail "GDRIVE_CLIENT_ID secret missing or malformed"
-[[ "${GDRIVE_CLIENT_SECRET:-}" =~ ^[A-Za-z0-9_-]{10,200}$ ]] || fail "GDRIVE_CLIENT_SECRET secret missing or malformed"
-[[ "${GDRIVE_REFRESH_TOKEN:-}" =~ ^[A-Za-z0-9._/-]{10,500}$ ]] || fail "GDRIVE_REFRESH_TOKEN secret missing or malformed"
+# Google credentials: printable, no spaces, no quote or backslash. They are passed to curl
+# through files (--data-urlencode name@file), never parsed as curl config.
+secret_ok() { [[ "$1" =~ ^[[:graph:]]{10,512}$ && "$1" != *\"* && "$1" != *\\* ]]; }
+secret_ok "${GDRIVE_CLIENT_ID:-}" || fail "GDRIVE_CLIENT_ID secret missing or malformed"
+secret_ok "${GDRIVE_CLIENT_SECRET:-}" || fail "GDRIVE_CLIENT_SECRET secret missing or malformed"
+secret_ok "${GDRIVE_REFRESH_TOKEN:-}" || fail "GDRIVE_REFRESH_TOKEN secret missing or malformed"
 [[ "${RENDER_AGE_RECIPIENT:-}" =~ ^age1[a-z0-9]{58}$ ]] || fail "RENDER_AGE_RECIPIENT secret missing or not a valid age public key"
 echo "::add-mask::$GDRIVE_CLIENT_SECRET"
 echo "::add-mask::$GDRIVE_REFRESH_TOKEN"
@@ -57,40 +61,55 @@ TAIL_DB=-50     # trailing audio beyond the output end must be quieter than this
 
 # ---- 4. Fetch inputs from private Google Drive (OAuth; no unauthenticated URLs) ----
 CURL_COMMON=(--fail --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 120)
+MAX_BYTES=104857600
 
 # Exchange the refresh token for a short-lived access token.
-# Credentials go through a private config file, never argv or logs.
-cat > "$WORK/token.conf" <<EOF
-url = "https://oauth2.googleapis.com/token"
-data-urlencode = "client_id=$GDRIVE_CLIENT_ID"
-data-urlencode = "client_secret=$GDRIVE_CLIENT_SECRET"
-data-urlencode = "refresh_token=$GDRIVE_REFRESH_TOKEN"
-data-urlencode = "grant_type=refresh_token"
-EOF
-ACCESS_TOKEN="$(curl "${CURL_COMMON[@]}" --config "$WORK/token.conf" | jq -r '.access_token // empty')" \
+# Secrets are written to private files and read by curl; they never appear in argv, logs or curl config.
+printf '%s' "$GDRIVE_CLIENT_ID" > "$WORK/cid"
+printf '%s' "$GDRIVE_CLIENT_SECRET" > "$WORK/csec"
+printf '%s' "$GDRIVE_REFRESH_TOKEN" > "$WORK/rtok"
+ACCESS_TOKEN="$(curl "${CURL_COMMON[@]}" \
+  --data-urlencode "client_id@$WORK/cid" \
+  --data-urlencode "client_secret@$WORK/csec" \
+  --data-urlencode "refresh_token@$WORK/rtok" \
+  --data-urlencode "grant_type=refresh_token" \
+  "https://oauth2.googleapis.com/token" | jq -r '.access_token // empty')" \
   || fail "could not obtain Google Drive access token"
-rm -f "$WORK/token.conf"
+rm -f "$WORK/cid" "$WORK/csec" "$WORK/rtok"
 [[ "$ACCESS_TOKEN" =~ ^[A-Za-z0-9._-]{20,2048}$ ]] || fail "Google token response invalid"
 echo "::add-mask::$ACCESS_TOKEN"
-printf 'header = "Authorization: Bearer %s"\n' "$ACCESS_TOKEN" > "$WORK/auth.conf"
+printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" > "$WORK/auth.hdr"
 
-# drive_fetch <file_id> <output_name> <allowed mime types, space separated>
+# drive_fetch <file_id> <output_basename> <allowed mime types, space separated>
+# Sets DL_PATH. The extension follows the real Drive mime type (jpeg -> .jpg, png -> .png).
 drive_fetch() {
-  local id="$1" name="$2" mimes="$3" meta mime size
-  meta="$(curl "${CURL_COMMON[@]}" --config "$WORK/auth.conf" \
-    "https://www.googleapis.com/drive/v3/files/$id?fields=mimeType,size&supportsAllDrives=true")" \
-    || fail "could not read Drive metadata for $name"
+  local id="$1" base="$2" mimes="$3" meta mime size can ext actual
+  meta="$(curl "${CURL_COMMON[@]}" -H @"$WORK/auth.hdr" \
+    "https://www.googleapis.com/drive/v3/files/$id?fields=mimeType,size,capabilities/canDownload&supportsAllDrives=true")" \
+    || fail "could not read Drive metadata for $base"
   mime="$(jq -r '.mimeType // empty' <<<"$meta")"
   size="$(jq -r '.size // empty' <<<"$meta")"
-  [[ " $mimes " == *" $mime "* ]] || fail "$name has an unsupported Drive mime type"
-  [[ "$size" =~ ^[0-9]+$ ]] && (( size > 0 && size <= 104857600 )) || fail "$name size missing or out of range"
-  curl "${CURL_COMMON[@]}" --max-filesize 104857600 --config "$WORK/auth.conf" -o "$WORK/$name" \
+  can="$(jq -r '.capabilities.canDownload // empty' <<<"$meta")"
+  [[ " $mimes " == *" $mime "* ]] || fail "$base has an unsupported Drive mime type"
+  [[ "$can" == "true" ]] || fail "$base is not downloadable (capabilities.canDownload is not true)"
+  [[ "$size" =~ ^[0-9]+$ ]] && (( size > 0 && size <= MAX_BYTES )) || fail "$base size missing or out of range"
+  case "$mime" in
+    image/jpeg) ext=jpg ;;
+    image/png) ext=png ;;
+    audio/mpeg|audio/mp3) ext=mp3 ;;
+    *) fail "unsupported mime type for $base" ;;
+  esac
+  DL_PATH="$WORK/$base.$ext"
+  curl "${CURL_COMMON[@]}" --max-filesize "$MAX_BYTES" -H @"$WORK/auth.hdr" -o "$DL_PATH" \
     "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true" \
-    || fail "could not download $name"
+    || fail "could not download $base"
+  actual="$(stat -c %s "$DL_PATH")"
+  (( actual > 0 && actual <= MAX_BYTES )) || fail "$base downloaded size out of range"
+  (( actual == size )) || fail "$base downloaded size ($actual) does not match Drive metadata ($size)"
 }
-drive_fetch "$IMAGE_FILE_ID" image.jpg "image/jpeg image/png"
-drive_fetch "$AUDIO_FILE_ID" audio.mp3 "audio/mpeg audio/mp3"
-rm -f "$WORK/auth.conf"
+drive_fetch "$IMAGE_FILE_ID" image "image/jpeg image/png"; IMAGE_PATH="$DL_PATH"
+drive_fetch "$AUDIO_FILE_ID" audio "audio/mpeg audio/mp3"; AUDIO_PATH="$DL_PATH"
+rm -f "$WORK/auth.hdr"
 
 # ---- 5. Validate media ----
 probe() { ffprobe -v error -protocol_whitelist file -select_streams "$1" -show_entries "$2" -of csv=s=x:p=0 "$3"; }
@@ -99,13 +118,15 @@ decoded_duration() {
   ffmpeg -nostdin -v error -protocol_whitelist file -i "$1" -vn -f null -progress pipe:1 -nostats - \
     | awk -F= '$1=="out_time_us" && $2 ~ /^[0-9]+$/ {t=$2} END{printf "%.3f", t/1e6}'
 }
-IMG_CODEC="$(probe v:0 stream=codec_name "$WORK/image.jpg")"
+IMG_CODEC="$(probe v:0 stream=codec_name "$IMAGE_PATH")"
 [[ "$IMG_CODEC" == "mjpeg" || "$IMG_CODEC" == "png" ]] || fail "image must be jpeg or png"
-IMG_DIM="$(probe v:0 stream=width,height "$WORK/image.jpg")"
+[[ ( "$IMAGE_PATH" == *.jpg && "$IMG_CODEC" == "mjpeg" ) || ( "$IMAGE_PATH" == *.png && "$IMG_CODEC" == "png" ) ]] \
+  || fail "image content does not match its Drive mime type"
+IMG_DIM="$(probe v:0 stream=width,height "$IMAGE_PATH")"
 IW="${IMG_DIM%x*}"; IH="${IMG_DIM#*x}"
 (( IW >= 256 && IW <= 4096 && IH >= 256 && IH <= 4096 )) || fail "image dimensions out of range"
-[[ "$(probe a:0 stream=codec_name "$WORK/audio.mp3")" == "mp3" ]] || fail "audio must be mp3"
-A_DUR="$(decoded_duration "$WORK/audio.mp3")"
+[[ "$(probe a:0 stream=codec_name "$AUDIO_PATH")" == "mp3" ]] || fail "audio must be mp3"
+A_DUR="$(decoded_duration "$AUDIO_PATH")"
 
 # Voiceover must match the requested duration (no truncation, no silent tail).
 awk -v d="$A_DUR" -v m="$DURATION" -v t="$REQ_TOL" 'BEGIN{ x=d-m; if (x<0) x=-x; exit !(d>0 && x<=t) }' \
@@ -114,7 +135,7 @@ awk -v d="$A_DUR" -v m="$DURATION" -v t="$REQ_TOL" 'BEGIN{ x=d-m; if (x<0) x=-x;
 # ---- 6. Render (fixed argv, no shell interpolation of input) ----
 # No -t: output length follows the audio (-shortest ends the looped image with the audio).
 ffmpeg -nostdin -hide_banner -loglevel error -protocol_whitelist file \
-  -loop 1 -framerate "$FPS" -i "$WORK/image.jpg" -i "$WORK/audio.mp3" \
+  -loop 1 -framerate "$FPS" -i "$IMAGE_PATH" -i "$AUDIO_PATH" \
   -vf "scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},format=yuv420p" \
   -c:v libx264 -preset veryfast -crf 23 -r "$FPS" -c:a aac -b:a 128k \
   -shortest -movflags +faststart "$WORK/render.mp4"
@@ -133,7 +154,7 @@ if awk -v oa="$OA_DUR" -v a="$A_DUR" 'BEGIN{ exit !(a-oa>0.01) }'; then
   awk -v oa="$OA_DUR" -v a="$A_DUR" -v t="$PAD_TOL" 'BEGIN{ exit !(a-oa<=t) }' \
     || fail "output audio ($OA_DUR s) is shorter than voiceover ($A_DUR s): truncated"
   # Fail closed: if the discarded audio cannot be measured, the run fails.
-  if ! TAIL_OUT="$(ffmpeg -nostdin -hide_banner -loglevel info -protocol_whitelist file -ss "$OA_DUR" -i "$WORK/audio.mp3" -vn -af volumedetect -f null - 2>&1)"; then
+  if ! TAIL_OUT="$(ffmpeg -nostdin -hide_banner -loglevel info -protocol_whitelist file -ss "$OA_DUR" -i "$AUDIO_PATH" -vn -af volumedetect -f null - 2>&1)"; then
     fail "could not analyse discarded voiceover audio"
   fi
   TAIL_MAX="$(printf '%s\n' "$TAIL_OUT" | awk '/max_volume:/{print $5}' | tail -n 1)"
