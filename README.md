@@ -34,8 +34,14 @@ Private content (scripts, prompts, audio, video, personal data, real render mani
 
 See `docs/ARCHITECTURE.md` (authoritative) and `docs/OBSOLETE.md`.
 
-Secrets (none configured yet): `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN` (scopes drive.readonly + drive.file), `GDRIVE_OUTPUT_FOLDER_ID`, `N8N_CALLBACK_URL`, `N8N_CALLBACK_TOKEN`.
+Secrets (none configured yet): `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN` (scopes drive.readonly + drive.file), `GDRIVE_OUTPUT_FOLDER_ID`, `GDRIVE_INPUT_FOLDER_ID` (the one flat folder the renderer may read from; must differ from the output folder; files elsewhere in Drive are refused), `N8N_CALLBACK_URL`, `N8N_CALLBACK_TOKEN`.
 
 ## Current status
 
 Spec-driven multi-scene renderer, private-Drive delivery and authenticated callback are implemented on branch `fix/cloud-only-m10-renderer`, covered by automated tests (`pytest`, run by `ci.yml`). Not merged to `main`, no secrets configured, n8n not connected, no render has run against real Drive.
+
+### Reliability notes
+
+- Concurrency is per `request_id`, so a newer dispatch never replaces a queued render. A duplicate dispatch of the same `request_id` reuses the first output (`<request_id>.mp4`); a changed spec needs a new `request_id`.
+- The callback is retried 5 times with capped backoff (honours `Retry-After`) and carries a stable `X-CFHQ-Idempotency-Key`; the receiver must treat terminal states as final.
+- Drive reads are limited to the input folder (`asset_forbidden` otherwise) and to a 400 MB total download budget per render.
