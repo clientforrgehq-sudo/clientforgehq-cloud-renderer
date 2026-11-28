@@ -1,0 +1,65 @@
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Non-secret correlation ID (A-Z a-z 0-9 _ -, max 64). Inputs are public."
+        required: true
+        type: string
+      source_ref:
+        description: "Opaque non-secret media reference (A-Z a-z 0-9 _ -, max 64)"
+        required: true
+        type: string
+      resolution:
+        required: true
+        type: choice
+        options: ["1080x1920", "720x1280"]
+        default: "1080x1920"
+      fps:
+        required: true
+        type: choice
+        options: ["24", "30"]
+        default: "30"
+      duration:
+        description: "Seconds, 1-60"
+        required: true
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
+      - name: Validate, render, encrypt
+        id: render
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RESOLUTION: ${{ inputs.resolution }}
+          FPS: ${{ inputs.fps }}
+          DURATION: ${{ inputs.duration }}
+          MEDIA_BASE_URL: ${{ secrets.MEDIA_BASE_URL }}
+          RENDER_ENCRYPTION_KEY: ${{ secrets.RENDER_ENCRYPTION_KEY }}
+        run: bash scripts/render.sh
+
+      - name: Upload encrypted output (1-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-${{ steps.render.outputs.job_id }}
+          path: out/*.mp4.enc
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
