@@ -186,3 +186,13 @@ def test_retry_after_partial_upload_does_not_duplicate_the_manifest(tmp_path, fi
     drive.uploads[f"{REQ}.manifest.json"] = ("manifest_file_id_1", FOLDER, b"{}")
     res = run_pipeline(drive, FID["spec"], REQ, JOB, work, FOLDER, str(tmp_path / "out"))
     assert drive.upload_log == [f"{REQ}.mp4"] and res["output_file_id"]
+
+
+def test_duplicate_dispatch_of_the_same_request_renders_and_uploads_once(tmp_path, files, spec):
+    """Run 1 renders; a duplicate run for the same request_id returns the SAME output without re-uploading."""
+    drive, work = make_drive(tmp_path, files, spec)
+    first = run_pipeline(drive, FID["spec"], REQ, JOB, work, FOLDER, str(tmp_path / "out"))
+    uploads_after_first = list(drive.upload_log)
+    second = run_pipeline(drive, FID["spec"], REQ, JOB + "-dup", work, FOLDER, str(tmp_path / "out2"))
+    assert second["output_file_id"] == first["output_file_id"] and second["reused"] is True
+    assert drive.upload_log == uploads_after_first == [f"{REQ}.manifest.json", f"{REQ}.mp4"]
