@@ -80,3 +80,76 @@ def test_render_main_fails_closed_on_missing_config(tmp_path, monkeypatch):
     base = {"GITHUB_RUN_ATTEMPT": "1", "REQUEST_ID": "0123456789abcdef0123", "SPEC_FILE_ID": "spec_file_id_00"}
     assert main(base) == 1 and "reason=not_configured" in out.read_text()
     assert main({**base, "REQUEST_ID": "short"}) == 1 and "reason=invalid_spec" in out.read_text()
+
+
+def _http(code, headers=None):
+    return urllib.error.HTTPError("u", code, "m", headers or {}, None)
+
+
+def test_post_makes_five_attempts_with_capped_backoff():
+    sleeps = []
+    o = Opener([_http(503)] * 5)
+    with pytest.raises(RuntimeError):
+        notify.post("https://n8n.example/w", "t" * 24, {}, opener=o, sleep=sleeps.append)
+    assert len(o.reqs) == 5 and sleeps == [2.0, 4.0, 8.0, 16.0]
+
+
+def test_post_honours_retry_after_on_429():
+    sleeps = []
+    o = Opener([_http(429, {"Retry-After": "7"}), 200])
+    assert notify.post("https://n8n.example/w", "t" * 24, {}, opener=o, sleep=sleeps.append) == 200
+    assert sleeps == [7.0]
+
+
+def test_idempotency_key_is_stable_across_retries():
+    o = Opener([_http(502), _http(502), 200])
+    notify.post("https://n8n.example/w", "t" * 24, notify.build_payload(ENV), opener=o, sleep=lambda s: None)
+    keys = [r.get_header("X-cfhq-idempotency-key") for r in o.reqs]
+    assert len(keys) == 3 and len(set(keys)) == 1
+    assert keys[0] == f"{ENV['REQUEST_ID']}:42:1"
+
+
+def test_delay_bounds():
+    assert notify._delay(0) == 2.0 and notify._delay(3) == 16.0 and notify._delay(10) == 30.0
+    assert notify._delay(0, "1") == 2.0  # never shorter than the base backoff
+    assert notify._delay(0, "999") == 60.0  # Retry-After is capped
+    assert notify._delay(0, "soon") == 2.0 and notify._delay(0, None) == 2.0
+
+
+def test_payload_rejects_trailing_newline_ids():
+    with pytest.raises(ValueError):
+        notify.build_payload({**ENV, "OUTPUT_FILE_ID": "out_file_id_000\n"})
+    with pytest.raises(ValueError):
+        notify.build_payload({**ENV, "REQUEST_ID": ENV["REQUEST_ID"] + "\n"})
+
+
+GOOD = {"GITHUB_RUN_ATTEMPT": "1", "REQUEST_ID": "0123456789abcdef0123", "SPEC_FILE_ID": "spec_file_id_00",
+        "GDRIVE_CLIENT_ID": "cid-0123456789", "GDRIVE_CLIENT_SECRET": "sec-0123456789",
+        "GDRIVE_REFRESH_TOKEN": "rt-0123456789", "GDRIVE_OUTPUT_FOLDER_ID": "output_folder_00"}
+
+
+def _no_network(monkeypatch):
+    import renderer.main as M
+    def boom(*a, **k):
+        raise AssertionError("must fail before touching Drive")
+    monkeypatch.setattr(M, "Drive", boom)
+
+
+def test_render_main_requires_input_folder(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "gh_out"; monkeypatch.setenv("GITHUB_OUTPUT", str(out)); _no_network(monkeypatch)
+    assert main(dict(GOOD)) == 1
+    assert "reason=not_configured" in out.read_text()
+    assert "GDRIVE_INPUT_FOLDER_ID" in capsys.readouterr().err
+
+
+def test_render_main_rejects_input_folder_equal_to_output(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "gh_out"; monkeypatch.setenv("GITHUB_OUTPUT", str(out)); _no_network(monkeypatch)
+    assert main({**GOOD, "GDRIVE_INPUT_FOLDER_ID": GOOD["GDRIVE_OUTPUT_FOLDER_ID"]}) == 1
+    assert "reason=not_configured" in out.read_text()
+    assert "must differ" in capsys.readouterr().err
+
+
+def test_render_main_rejects_trailing_newline_request_id(tmp_path, monkeypatch):
+    out = tmp_path / "gh_out"; monkeypatch.setenv("GITHUB_OUTPUT", str(out)); _no_network(monkeypatch)
+    assert main({**GOOD, "REQUEST_ID": GOOD["REQUEST_ID"] + "\n", "GDRIVE_INPUT_FOLDER_ID": "input_folder_000"}) == 1
+    assert "reason=invalid_spec" in out.read_text()
