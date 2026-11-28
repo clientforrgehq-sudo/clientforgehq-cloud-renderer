@@ -168,11 +168,17 @@ def _list_routes(resp):
 
 
 def test_find_output_returns_existing_file_id(tmp_path):
-    body = json.dumps({"files": [{"id": "found_id_000001"}]}).encode()
+    body = json.dumps({"files": [{"id": "found_id_000001", "name": "req_000001.mp4"}]}).encode()
     d, t = mk(tmp_path, _list_routes((200, {}, body)))
     assert d.find_output("req_000001.mp4", "folder_id_000") == "found_id_000001"
     q = t.calls[-1][1]
     assert "trashed" in q and "req_000001.mp4" in q and "folder_id_000" in q
+
+
+def test_find_output_ignores_files_with_a_different_name(tmp_path):
+    body = json.dumps({"files": [{"id": "other_id_0000001", "name": "someone_else.mp4"}]}).encode()
+    d, _ = mk(tmp_path, _list_routes((200, {}, body)))
+    assert d.find_output("req_000001.mp4", "folder_id_000") is None
 
 
 def test_find_output_returns_none_when_absent(tmp_path):
