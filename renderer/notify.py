@@ -25,11 +25,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+TITLE_RE = re.compile(r"^render ([A-Za-z0-9_-]{16,64})\Z")
+
+
+def request_id_from_title(title: str) -> str:
+    """render-cancelled.yml reports runs that never reached their notify job. The only thing known about such a run
+    is its title ("render <request_id>"); it is accepted only if it matches exactly, then re-validated as an id."""
+    m = TITLE_RE.match(title or "")
+    if not m:
+        raise ValueError("run title is not a render run")
+    return m.group(1)
+
+
 def build_payload(env) -> dict:
     result = env.get("RENDER_RESULT", "")
     if result not in CONCLUSIONS:
         raise ValueError("RENDER_RESULT invalid")
-    reason = env.get("REASON", "") or ("rerun_rejected" if result == "skipped" else "unexpected")
+    reason = env.get("REASON", "") or {"skipped": "rerun_rejected", "cancelled": "cancelled"}.get(result, "unexpected")
     if reason not in REASONS:
         reason = "unexpected"
     out_id = env.get("OUTPUT_FILE_ID", "")
@@ -38,11 +50,11 @@ def build_payload(env) -> dict:
     conclusion = result
     if result == "success" and (not out_id or reason != "ok"):
         conclusion, reason = "failure", "unexpected"  # success must carry a verified output
-    request_id = env.get("REQUEST_ID", "")
+    request_id = env.get("REQUEST_ID", "") or request_id_from_title(env.get("RUN_TITLE", ""))
     if not ID_RE.match(request_id):
         raise ValueError("REQUEST_ID invalid")
-    return {"request_id": request_id, "run_id": int(env["GITHUB_RUN_ID"]),
-            "run_attempt": int(env.get("GITHUB_RUN_ATTEMPT", "1")), "conclusion": conclusion,
+    return {"request_id": request_id, "run_id": int(env.get("TARGET_RUN_ID") or env["GITHUB_RUN_ID"]),
+            "run_attempt": int(env.get("TARGET_RUN_ATTEMPT") or env.get("GITHUB_RUN_ATTEMPT", "1")), "conclusion": conclusion,
             "reason": reason, "output_file_id": out_id if conclusion == "success" else "",
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
