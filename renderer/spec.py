@@ -16,9 +16,9 @@ import re
 
 from .errors import SpecError
 
-ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,100}$")
-COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")  # \Z, not $: "$" also matches before a trailing newline
+FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,100}\Z")
+COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 PLACEHOLDER_RE = re.compile(r"\{\{|\}\}|\bTODO\b|\bTBD\b|PLACEHOLDER|lorem ipsum|\bXXX+\b", re.I)
 # ASS override/escape characters and control characters are refused outright.
 FORBIDDEN_TEXT_RE = re.compile(r"[{}\\\x00-\x1f\x7f]")
@@ -77,7 +77,7 @@ def _text(v, where, max_len):
     return v.strip()
 
 
-def validate_spec(spec: dict, request_id: str) -> dict:
+def _validate_spec(spec: dict, request_id: str) -> dict:
     """Return a normalised copy of the spec or raise SpecError."""
     _only(spec, {"schema_version", "request_id", "approved_for_render", "canvas", "audio",
                  "safe_zone", "branding", "assets", "scenes", "subtitles"}, "spec")
@@ -164,7 +164,7 @@ def validate_spec(spec: dict, request_id: str) -> dict:
         where = f"scenes[{i}]"
         _only(s, {"id", "type", "start_s", "duration_s", "headline", "asset", "fallback_on_error"}, where)
         sid = _req(s, "id", where)
-        if not isinstance(sid, str) or not re.match(r"^[A-Za-z0-9_-]{1,32}$", sid) or sid in seen:
+        if not isinstance(sid, str) or not re.match(r"^[A-Za-z0-9_-]{1,32}\Z", sid) or sid in seen:
             raise SpecError(f"{where}.id invalid or duplicated")
         seen.add(sid)
         stype = _req(s, "type", where)
@@ -236,3 +236,14 @@ def validate_spec(spec: dict, request_id: str) -> dict:
         "subtitles": {"cues": cues},
         "total_duration_s": total,
     }
+
+
+def validate_spec(spec: dict, request_id: str) -> dict:
+    """Public entry point. Any structural surprise (wrong JSON types, unhashable values) is reported as
+    invalid_spec - never as an opaque "unexpected" failure."""
+    try:
+        return _validate_spec(spec, request_id)
+    except SpecError:
+        raise
+    except (TypeError, KeyError, AttributeError, ValueError, IndexError) as e:
+        raise SpecError(f"spec is structurally invalid ({type(e).__name__})") from e
