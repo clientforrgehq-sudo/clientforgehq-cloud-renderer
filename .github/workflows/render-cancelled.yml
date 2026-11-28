@@ -29,6 +29,7 @@ jobs:
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
           TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
           TARGET_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CALLBACK_SOURCE: reporter
           RENDER_RESULT: ${{ github.event.workflow_run.conclusion == 'cancelled' && 'cancelled' || 'failure' }}
           N8N_CALLBACK_URL: ${{ secrets.N8N_CALLBACK_URL }}
           N8N_CALLBACK_TOKEN: ${{ secrets.N8N_CALLBACK_TOKEN }}
