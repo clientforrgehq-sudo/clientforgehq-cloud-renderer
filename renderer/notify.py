@@ -33,7 +33,7 @@ def build_payload(env) -> dict:
     if reason not in REASONS:
         reason = "unexpected"
     out_id = env.get("OUTPUT_FILE_ID", "")
-    if out_id and not re.match(r"^[A-Za-z0-9_-]{10,100}$", out_id):
+    if out_id and not re.match(r"^[A-Za-z0-9_-]{10,100}\Z", out_id):
         raise ValueError("OUTPUT_FILE_ID invalid")
     conclusion = result
     if result == "success" and (not out_id or reason != "ok"):
@@ -47,15 +47,27 @@ def build_payload(env) -> dict:
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
-def post(url: str, token: str, payload: dict, attempts: int = 3, opener=None, sleep=time.sleep) -> int:
+def _delay(i: int, retry_after=None) -> float:
+    """Exponential backoff 2, 4, 8, 16 s (capped at 30 s); a numeric Retry-After is honoured up to 60 s."""
+    base = min(30, 2 ** (i + 1))
+    try:
+        return float(min(60, max(base, int(retry_after)))) if retry_after is not None else float(base)
+    except (TypeError, ValueError):
+        return float(base)
+
+
+def post(url: str, token: str, payload: dict, attempts: int = 5, opener=None, sleep=time.sleep) -> int:
     if not url.startswith("https://"):
         raise ValueError("callback URL must be https")
     opener = opener or urllib.request.build_opener(_NoRedirect)
     body = json.dumps(payload).encode()
+    key = ":".join(str(payload.get(k, "")) for k in ("request_id", "run_id", "run_attempt"))  # stable across retries
     last = None
     for i in range(attempts):
+        retry_after = None
         req = urllib.request.Request(url, data=body, method="POST", headers={
-            "Content-Type": "application/json", "X-CFHQ-Token": token})
+            "Content-Type": "application/json", "X-CFHQ-Token": token,
+"X-CFHQ-Idempotency-Key": key})
         try:
             with opener.open(req, timeout=30) as r:
                 if 200 <= r.status < 300:
@@ -63,12 +75,13 @@ def post(url: str, token: str, payload: dict, attempts: int = 3, opener=None, sl
                 last = r.status
         except urllib.error.HTTPError as e:
             last = e.code
+            retry_after = (getattr(e, "headers", None) or {}).get("Retry-After")
             if 400 <= e.code < 500 and e.code != 429:
                 break  # auth/schema problems will not fix themselves
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = type(e).__name__
         if i < attempts - 1:
-            sleep(2 ** (i + 1))
+            sleep(_delay(i, retry_after))
     raise RuntimeError(f"callback delivery failed ({last})")
 
 
