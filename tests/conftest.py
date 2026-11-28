@@ -38,6 +38,7 @@ class FakeDrive:
     def __init__(self, workdir, files):
         self.work, self.files, self.mimes = workdir, files, {}
         self.fetched, self.uploads = [], {}
+        self.upload_log = []
 
     def fetch(self, file_id, kind, base, max_bytes=None):
         self.fetched.append(file_id)
@@ -50,7 +51,12 @@ class FakeDrive:
         self.mimes[file_id] = mime
         return dest
 
+    def find_output(self, name, folder_id):
+        hit = self.uploads.get(name)
+        return hit[0] if hit and hit[1] == folder_id else None
+
     def upload(self, path, name, mime, folder_id):
+        self.upload_log.append(name)
         fid = f"up_{len(self.uploads):04d}_{name[-8:].replace('.', '_')}x"
         with open(path, "rb") as f:
             self.uploads[name] = (fid, folder_id, f.read())
