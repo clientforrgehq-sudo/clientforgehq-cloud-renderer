@@ -20,7 +20,7 @@ n8n (copy of Starter, M10)                GitHub Actions (this repo)            
 | Private I/O | `renderer/drive.py` |
 | Orchestration | `renderer/pipeline.py`, `renderer/main.py` |
 | Callback | `renderer/notify.py` |
-| Triggers | `.github/workflows/render.yml` (dispatch only), `ci.yml` (tests, no secrets) |
+| Triggers | `.github/workflows/render.yml` (dispatch only), `render-cancelled.yml (workflow_run reporter), ci.yml` (tests, no secrets) |
 
 ## M10 contract mapping
 M10 `Build Render Spec` produces `render_spec` with canvas, encode, audio (narration, loudness -14 LUFS / -1 dBTP), safe_zone, shots,
@@ -50,8 +50,8 @@ Never forwarded: M10 `job.ffmpeg_args` (the renderer accepts no commands). Spec 
 
 - Output names are deterministic: <request_id>.mp4 and <request_id>.manifest.json. Before rendering, pipeline.py asks Drive (find_output) whether the MP4 already exists in the output folder; if so it returns it (reused) without rendering or uploading. The spec is still fetched and validated first, so an unapproved spec never reuses an output. The manifest is uploaded only if absent, so a retry after a partial upload adds only the missing MP4. The MP4 is only ever uploaded after QC passed.
 - A changed spec for an already-rendered request_id will NOT re-render; use a new request_id.
-- GitHub keeps at most one pending run per concurrency group. Groups are per request_id, so dispatches for different requests never replace each other. For the same request_id: run 1 runs, run 2 waits, a run 3 replaces run 2, which ends cancelled without a callback. That is not a lost job: run 1 and run 3 each deliver a callback for the same request_id, and run 3 (or run 2 if it was not replaced) reuses run 1 output when run 1 succeeded.
-- The only run that can end without a callback is one cancelled while still pending (replaced, or cancelled by a person). Therefore n8n must key on request_id (not run id), treat terminal states as final, and run the watchdog (GET the run, reconcile). The workflow cannot report its own cancellation before it starts.
+- Concurrency groups are per request_id: they stop two runs of the SAME request rendering at once and stop different requests replacing each other. They are NOT lossless: GitHub keeps one pending run per group, so a third dispatch of one request_id cancels the pending second run before any job starts. Run 1 and the replacing run still report for that request_id, and a successful run 1 output is reused.
+- Runs that end without their notify job (cancelled while queued, cancelled by a person, startup_failure) are reported by .github/workflows/render-cancelled.yml: a workflow_run reporter that posts conclusion cancelled (reason cancelled) or failure for the ORIGINAL run id, with the request_id taken from the run title (render plus request_id) after strict validation. It only takes effect once merged to main (workflow_run runs from the default branch). That GitHub emits workflow_run for a run cancelled while pending is an assumption not yet observed here, so the n8n watchdog stays mandatory.
 - Callback delivery: 5 attempts, backoff 2/4/8/16 s (cap 30 s), Retry-After honoured up to 60 s, 4xx other than 429 not retried; the notify job has a 10 minute timeout. If delivery still fails the job fails visibly and the watchdog is the backstop.
 - Drive reads are restricted to the input folder (GDRIVE_INPUT_FOLDER_ID, flat, must differ from the output folder): a file whose parents do not include it is refused with asset_forbidden before download. Total download budget per render: 400 MB.
 - Media containers: images must be plain jpeg/png (ffprobe format image2/png_pipe/jpeg_pipe); narration must be plain mp3 or wav; a mime/codec mismatch is refused.
@@ -68,3 +68,12 @@ Never forwarded: M10 `job.ffmpeg_args` (the renderer accepts no commands). Spec 
 
 Repository secrets: GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN (scopes drive.readonly + drive.file; consent screen must be In production or the token expires in 7 days), GDRIVE_OUTPUT_FOLDER_ID, GDRIVE_INPUT_FOLDER_ID, N8N_CALLBACK_URL, N8N_CALLBACK_TOKEN.
 Known limit: a run queued behind another can be replaced by a newer one and ends `cancelled` without a callback; the watchdog covers it.
+
+## Terminal-state matrix (every accepted request must end in one of these)
+
+- Render succeeded or failed with a reason: the notify job calls back (success needs a verified output id, otherwise it is downgraded to failure).
+- Render job cancelled or timed out after starting: the notify job (if: always()) still calls back with the result.
+- Run cancelled while queued, replaced, or startup_failure: render-cancelled.yml calls back (after merge to main).
+- Callback undeliverable after 5 attempts, or a reporter unavailable: the notify job fails visibly and the n8n watchdog (GET the run, reconcile) must close the request. The watchdog is not built yet, so until it exists such a request can stay non-terminal.
+- Dispatcher rules (n8n, not built): claim the request_id row BEFORE dispatching; dispatch each request_id at most once; never auto-retry a dispatch on 5xx or timeout; the row is terminal only on a verified callback for the tracked run id or by watchdog reconciliation; a cancelled callback for a run id the row does not track is informational.
+- A failed or cancelled first run publishes nothing a later run could mistake for a result: the MP4 is uploaded last, after QC and the manifest, so a retry of the same request_id re-renders (nothing to reuse) or only completes the missing upload (covered by tests).
