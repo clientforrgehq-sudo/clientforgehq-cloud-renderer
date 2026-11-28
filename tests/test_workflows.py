@@ -19,7 +19,8 @@ def test_render_only_workflow_dispatch_with_fixed_inputs():
     assert set(d["on"]) == {"workflow_dispatch"}
     assert set(d["on"]["workflow_dispatch"]["inputs"]) == {"request_id", "spec_file_id"}
     assert d["permissions"] == {"contents": "read"}
-    assert d["concurrency"] == {"group": "render", "cancel-in-progress": False}
+    # per-request group: a global group would let a newer dispatch replace a queued run (a lost job)
+    assert d["concurrency"] == {"group": "render-${{ inputs.request_id }}", "cancel-in-progress": False}
     assert d["run-name"] == "render ${{ inputs.request_id }}"
 
 
@@ -62,3 +63,10 @@ def test_renderer_has_no_shell_execution():
     for p in (ROOT / "renderer").glob("*.py"):
         s = p.read_text()
         assert "shell=True" not in s and "os.system" not in s and "eval(" not in s
+
+
+def test_render_receives_input_folder_secret_and_notify_has_time_to_retry():
+    d = load("render.yml")
+    text = (W / "render.yml").read_text()
+    assert "GDRIVE_INPUT_FOLDER_ID: ${{ secrets.GDRIVE_INPUT_FOLDER_ID }}" in text
+    assert d["jobs"]["notify"]["timeout-minutes"] >= 10  # 5 attempts with backoff plus 30 s request timeouts
