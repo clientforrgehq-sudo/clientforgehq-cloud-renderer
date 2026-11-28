@@ -30,6 +30,15 @@ Runners are temporary and discarded after each run.
 
 Private content (scripts, prompts, audio, video, personal data, real render manifests) is kept out of this public repository.
 
+## Required secrets and OAuth scopes
+
+None of these are configured yet. They are set later under repository Settings, Secrets and variables, Actions.
+
+- GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN: OAuth 2.0 credentials (refresh-token flow) for a Google Cloud OAuth client, used to download the private image and voiceover from Google Drive. Scope: https://www.googleapis.com/auth/drive.readonly (read-only). The workflow never writes to Drive.
+- RENDER_AGE_RECIPIENT: age public key used to encrypt the rendered MP4. The matching private key stays with the consumer and is never stored in GitHub or this repository.
+
+Workflow inputs are image_file_id and audio_file_id (Google Drive file IDs). They are visible in the public run page but grant no access without the OAuth credentials. There is no unauthenticated URL fetching. If the OAuth consent screen is in Testing mode, Google expires refresh tokens after 7 days, so set it to In production.
+
 ## Current status
 
-Phase 1 (manual workflow_dispatch FFmpeg render, encrypted 1-day artifact output) is implemented on a review branch and has not been run. Required secrets (MEDIA_BASE_URL, RENDER_AGE_RECIPIENT) are not configured and n8n is not connected.
+Phase 1 and Phase 2A are implemented on a review branch and have not been run: manual workflow_dispatch FFmpeg render, private Google Drive inputs via OAuth, and an age-encrypted 1-day artifact output. No secrets are configured and n8n is not connected.
