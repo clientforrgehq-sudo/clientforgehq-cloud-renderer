@@ -22,7 +22,7 @@ on:
         options: ["24", "30"]
         default: "30"
       duration:
-        description: "Seconds, 1-60"
+        description: "Seconds, 1-60. Must match the voiceover length within 0.5s."
         required: true
         type: string
         default: "30"
@@ -40,8 +40,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - name: Install FFmpeg and age
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg age
 
       - name: Validate, render, encrypt
         id: render
@@ -52,14 +52,14 @@ jobs:
           FPS: ${{ inputs.fps }}
           DURATION: ${{ inputs.duration }}
           MEDIA_BASE_URL: ${{ secrets.MEDIA_BASE_URL }}
-          RENDER_ENCRYPTION_KEY: ${{ secrets.RENDER_ENCRYPTION_KEY }}
+          RENDER_AGE_RECIPIENT: ${{ secrets.RENDER_AGE_RECIPIENT }}
         run: bash scripts/render.sh
 
       - name: Upload encrypted output (1-day retention)
         uses: actions/upload-artifact@v4
         with:
           name: render-${{ steps.render.outputs.job_id }}
-          path: out/*.mp4.enc
+          path: out/*.mp4.age
           retention-days: 1
           if-no-files-found: error
           compression-level: 0
