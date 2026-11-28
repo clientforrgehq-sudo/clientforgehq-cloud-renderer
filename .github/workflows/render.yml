@@ -7,8 +7,12 @@ on:
         description: "Non-secret correlation ID (A-Z a-z 0-9 _ -, max 64). Inputs are public."
         required: true
         type: string
-      source_ref:
-        description: "Opaque non-secret media reference (A-Z a-z 0-9 _ -, max 64)"
+      image_file_id:
+        description: "Google Drive file ID of the image (jpeg/png). Non-secret; access needs the OAuth secrets."
+        required: true
+        type: string
+      audio_file_id:
+        description: "Google Drive file ID of the voiceover (mp3). Non-secret; access needs the OAuth secrets."
         required: true
         type: string
       resolution:
@@ -40,18 +44,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install FFmpeg and age
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg age
+      - name: Install FFmpeg, age and jq
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg age jq
 
       - name: Validate, render, encrypt
         id: render
         env:
           REQUEST_ID: ${{ inputs.request_id }}
-          SOURCE_REF: ${{ inputs.source_ref }}
+          IMAGE_FILE_ID: ${{ inputs.image_file_id }}
+          AUDIO_FILE_ID: ${{ inputs.audio_file_id }}
           RESOLUTION: ${{ inputs.resolution }}
           FPS: ${{ inputs.fps }}
           DURATION: ${{ inputs.duration }}
-          MEDIA_BASE_URL: ${{ secrets.MEDIA_BASE_URL }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           RENDER_AGE_RECIPIENT: ${{ secrets.RENDER_AGE_RECIPIENT }}
         run: bash scripts/render.sh
 
