@@ -161,3 +161,54 @@ def test_reporter_workflow_declares_its_source_and_render_yml_does_not():
     step = [s for s in load("render-cancelled.yml")["jobs"]["report"]["steps"] if "run" in s][0]
     assert step["env"]["CALLBACK_SOURCE"] == "reporter"
     assert "CALLBACK_SOURCE" not in (W / "render.yml").read_text()
+
+
+
+# --- callback contract: source is carried everywhere and never changes the idempotency key ---------------------
+
+PAYLOAD_KEYS = {"request_id", "run_id", "run_attempt", "conclusion", "reason", "source", "output_file_id", "ts"}
+
+
+def test_every_payload_carries_source_and_the_full_key_set():
+    ok = {"RENDER_RESULT": "success", "REQUEST_ID": REQ, "GITHUB_RUN_ID": "1", "REASON": "ok", "OUTPUT_FILE_ID": "out_file_id_000"}
+    reporter = {"RENDER_RESULT": "cancelled", "RUN_TITLE": TITLE, "TARGET_RUN_ID": "777", "CALLBACK_SOURCE": "reporter"}
+    for env, source in ((ok, "notify"), (reporter, "reporter")):
+        p = notify.build_payload(env)
+        assert set(p) == PAYLOAD_KEYS and p["source"] == source
+
+
+class _Resp:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_idempotency_key_ignores_source_so_notify_and_reporter_callbacks_collapse():
+    seen = []
+
+    class Opener:
+        def open(self, req, timeout=None):
+            seen.append((dict((k.lower(), v) for k, v in req.header_items()), req.data))
+            return _Resp()
+
+    base = {"request_id": REQ, "run_id": 777, "run_attempt": 1, "conclusion": "cancelled", "reason": "cancelled", "output_file_id": ""}
+    for source in ("notify", "reporter"):
+        notify.post("https://n8n.example/webhook/x", "t" * 24, {**base, "source": source}, opener=Opener())
+    keys = {h["x-cfhq-idempotency-key"] for h, _ in seen}
+    assert keys == {f"{REQ}:777:1"}
+    assert [b"\"source\": \"notify\"" in b for _, b in seen] == [True, False]
+    assert [b"\"source\": \"reporter\"" in b for _, b in seen] == [False, True]
+
+
+def test_docs_describe_the_callback_contract_including_source():
+    arch = (W.parents[1] / "docs" / "ARCHITECTURE.md").read_text()
+    readme = (W.parents[1] / "README.md").read_text()
+    assert "source" in readme and "request_id:run_id:run_attempt" in readme
+    for needle in ("Callback contract", "source is NOT part of the key", "never overwrite", "ts is informational",
+                   "untracked run", "duplicate", "run_attempt is not 1", "dispatched only when the row is still claimed"):
+        assert needle in arch, needle
+    assert "source, output_file_id" in arch  # the diagram payload lists source too
