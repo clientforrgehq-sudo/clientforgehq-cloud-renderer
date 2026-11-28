@@ -11,6 +11,7 @@ REASONS = (
     "license_blocked",
     "asset_unavailable",
     "asset_invalid",
+    "asset_forbidden",
     "narration_invalid",
     "sync_mismatch",
     "render_error",
