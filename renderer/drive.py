@@ -9,11 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from .errors import RenderError
+from .spec import FILE_ID_RE
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3/files"
@@ -21,6 +23,7 @@ UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 
 MAX_BYTES = 100 * 1024 * 1024
 MAX_SPEC_BYTES = 256 * 1024
+MAX_TOTAL_BYTES = 400 * 1024 * 1024  # budget for all downloads in one render
 MIMES = {
     "image": {"image/jpeg": "jpg", "image/png": "png"},
     "video": {"video/mp4": "mp4"},
@@ -72,12 +75,14 @@ def _md5(path):
 
 
 class Drive:
-    def __init__(self, client_id, client_secret, refresh_token, workdir, transport=default_transport):
+    def __init__(self, client_id, client_secret, refresh_token, workdir, transport=default_transport, input_folder_id=None):
         self._creds = (client_id, client_secret, refresh_token)
         self._work = workdir
         self._t = transport
         self._token = None
         self.mimes = {}  # file_id -> mime of fetched files
+        self._input_folder = input_folder_id  # assets must live directly in this folder
+        self._spent, self._budget = 0, MAX_TOTAL_BYTES
 
     # --- auth -------------------------------------------------------------------------------
     def _access_token(self):
@@ -121,11 +126,16 @@ class Drive:
     def fetch(self, file_id: str, kind: str, base: str, max_bytes: int = MAX_BYTES) -> str:
         """Download after verifying mime, size, canDownload, not-trashed and md5. Returns local path."""
         allowed = MIMES[kind]
-        q = urllib.parse.urlencode({"fields": "mimeType,size,md5Checksum,trashed,capabilities/canDownload",
+        q = urllib.parse.urlencode({"fields": "mimeType,size,md5Checksum,trashed,parents,capabilities/canDownload",
                                     "supportsAllDrives": "true"})
         status, _, data = self._t("GET", f"{API}/{urllib.parse.quote(file_id)}?{q}", self._auth(), None)
         self._check(status, data, f"metadata({base})", "asset_unavailable")
         meta = json.loads(data)
+        # least privilege: the OAuth scope can read the whole Drive, so only the dedicated input folder is allowed
+        if not self._input_folder:
+            raise RenderError("not_configured", f"{base}: input folder is not configured")
+        if self._input_folder not in (meta.get("parents") or []):
+            raise RenderError("asset_forbidden", f"{base}: not in the input folder")
         mime = meta.get("mimeType")
         if mime not in allowed:
             raise RenderError("asset_invalid", f"{base}: unsupported Drive mime type")
@@ -136,6 +146,9 @@ class Drive:
         size = meta.get("size", "")
         if not (isinstance(size, str) and size.isdigit() and 0 < int(size) <= max_bytes):
             raise RenderError("asset_invalid", f"{base}: size missing or out of range")
+        self._spent += int(size)
+        if self._spent > self._budget:
+            raise RenderError("asset_invalid", "total download budget exceeded")
         path = os.path.join(self._work, f"{base}.{allowed[mime]}")
         q = urllib.parse.urlencode({"alt": "media", "supportsAllDrives": "true"})
         status, _, data = self._t("GET", f"{API}/{urllib.parse.quote(file_id)}?{q}", self._auth(), None,
@@ -169,3 +182,16 @@ class Drive:
                 or not res.get("id")):
             raise RenderError("upload_failed", "uploaded file failed verification (name/parent/size/md5)")
         return res["id"]
+
+    def find_output(self, name: str, folder_id: str):
+        """Idempotency: ID of a non-trashed file called `name` that this app already wrote into the
+        output folder, or None. The name derives from a validated request_id, so the query is injection-safe."""
+        if not (re.match(r"^[A-Za-z0-9_.-]{1,100}\Z", name) and FILE_ID_RE.match(folder_id)):
+            raise RenderError("not_configured", "invalid output lookup arguments")
+        q = f"'{folder_id}' in parents and name = '{name}' and trashed = false"
+        params = urllib.parse.urlencode({"q": q, "fields": "files(id,name)", "pageSize": "5",
+                                        "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"})
+        status, _, data = self._t("GET", f"{API}?{params}", self._auth(), None)
+        self._check(status, data, "lookup", "upload_failed")
+        hits = [f for f in json.loads(data or b"{}").get("files", []) if f.get("name") == name and f.get("id")]
+        return hits[0]["id"] if hits else None
