@@ -19,10 +19,12 @@ on:
 permissions:
   contents: read
 
-# One concurrency group PER request_id. A single global group would let a newer dispatch REPLACE a queued run
-# (GitHub keeps only one pending run per group), losing that job with no callback. Per-request groups never drop a
-# queued render; a duplicate dispatch of the same request_id is serialised and then reuses the existing output
-# (idempotent). Overall parallelism is bounded by GitHub runner limits, which queue extra jobs rather than drop them.
+# Concurrency is per request_id. It stops two runs of the SAME request from rendering at once (they would race on the
+# Drive output names) and keeps different requests from replacing each other. It does NOT make queueing lossless:
+# GitHub keeps one pending run per group, so a THIRD dispatch of the same request_id cancels the pending second run,
+# which ends "cancelled" without starting any job - the notify job below never runs for it. That case is reported by
+# render-cancelled.yml (a workflow_run reporter that only takes effect from the default branch) and by the n8n watchdog,
+# and the dispatcher must dispatch each request_id at most once. Parallelism across requests is bounded by runner limits.
 concurrency:
   group: render-${{ inputs.request_id }}
   cancel-in-progress: false
