@@ -34,6 +34,10 @@ def run_pipeline(drive, spec_file_id: str, request_id: str, job_id: str, workdir
                  output_folder_id: str, outdir: str) -> dict:
     spec = load_spec(drive, spec_file_id, request_id)  # licence/approval/brand failures stop here
     assets = spec["assets"]
+    # idempotency: a retried or duplicate dispatch of the same request must not render or upload twice
+    existing = drive.find_output(f"{request_id}.mp4", output_folder_id)
+    if existing:
+      return {"output_file_id": existing, "manifest": None, "reused": True}
 
     # narration (mp3 or WAV): decoded duration is the clock for the whole timeline
     nar = assets[spec["audio"]["narration_asset"]]
@@ -68,7 +72,7 @@ def run_pipeline(drive, spec_file_id: str, request_id: str, job_id: str, workdir
             fallback_reasons[s["id"]] = e.reason
 
     os.makedirs(outdir, exist_ok=True)
-    out_mp4 = os.path.join(outdir, f"{job_id}.mp4")
+    out_mp4 = os.path.join(outdir, f"{request_id}.mp4")
     r = render_video(spec, nar_path, nar_dur, logo_path, scene_media, workdir, out_mp4)
     qc = run_qc(out_mp4, r["video"], spec, nar_dur)
 
@@ -79,11 +83,12 @@ def run_pipeline(drive, spec_file_id: str, request_id: str, job_id: str, workdir
         "provenance": [{"asset": k, "kind": v["kind"], "license": v["license"], "source": v["source"],
                         "attribution": v["attribution"]} for k, v in sorted(assets.items())],
     }
-    man_path = os.path.join(outdir, f"{job_id}.manifest.json")
+    man_path = os.path.join(outdir, f"{request_id}.manifest.json")
     with open(man_path, "w") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
 
     # upload manifest first, MP4 last: the MP4 appearing in Drive means QC passed and the manifest exists
-    drive.upload(man_path, f"{job_id}.manifest.json", "application/json", output_folder_id)
-    file_id = drive.upload(out_mp4, f"{job_id}.mp4", "video/mp4", output_folder_id)
+    if not drive.find_output(f"{request_id}.manifest.json", output_folder_id):
+      drive.upload(man_path, f"{request_id}.manifest.json", "application/json", output_folder_id)
+    file_id = drive.upload(out_mp4, f"{request_id}.mp4", "video/mp4", output_folder_id)
     return {"output_file_id": file_id, "manifest": manifest}
