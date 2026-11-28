@@ -28,7 +28,7 @@ def tok():
 
 def meta(**kw):
     m = {"mimeType": "image/png", "size": "5", "md5Checksum": hashlib.md5(b"hello").hexdigest(),
-         "trashed": False, "capabilities": {"canDownload": True}}
+         "trashed": False, "parents": ["inbox_folder_00"], "capabilities": {"canDownload": True}}
     m.update(kw)
     return (200, {}, json.dumps(m).encode())
 
@@ -43,7 +43,7 @@ def routes_for(meta_resp, content=b"hello", status=200):
 
 def mk(tmp_path, routes):
     t = T(routes)
-    return D.Drive("cid-0123456789", "sec-0123456789", "rt-0123456789", str(tmp_path), transport=t), t
+    return D.Drive("cid-0123456789", "sec-0123456789", "rt-0123456789", str(tmp_path), transport=t, input_folder_id="inbox_folder_00"), t
 
 
 def test_fetch_ok_verifies_and_uses_bearer(tmp_path):
@@ -130,3 +130,67 @@ def test_upload_verification_failures(tmp_path, bad):
 def test_default_transport_refuses_plain_http():
     with pytest.raises(RenderError):
         D.default_transport("GET", "http://example.com/x", {}, None)
+
+
+def test_fetch_rejects_file_outside_input_folder(tmp_path):
+    d, t = mk(tmp_path, routes_for(meta(parents=["elsewhere_folder"])))
+    with pytest.raises(RenderError) as e:
+        d.fetch("file_id_000000", "image", "img")
+    assert e.value.reason == "asset_forbidden"
+    assert not any("alt=media" in c[1] for c in t.calls)  # never downloaded
+
+
+def test_fetch_rejects_file_with_no_parents(tmp_path):
+    d, _ = mk(tmp_path, routes_for(meta(parents=[])))
+    with pytest.raises(RenderError) as e:
+        d.fetch("file_id_000000", "image", "img")
+    assert e.value.reason == "asset_forbidden"
+
+
+def test_fetch_requires_configured_input_folder(tmp_path):
+    t = T(routes_for(meta()))
+    d = D.Drive("cid-0123456789", "sec-0123456789", "rt-0123456789", str(tmp_path), transport=t)
+    with pytest.raises(RenderError) as e:
+        d.fetch("file_id_000000", "image", "img")
+    assert e.value.reason == "not_configured"
+
+
+def test_total_download_budget_is_enforced(tmp_path):
+    d, _ = mk(tmp_path, routes_for(meta()))
+    d._budget = 4  # the 5-byte asset would exceed the aggregate budget
+    with pytest.raises(RenderError, match="budget") as e:
+        d.fetch("file_id_000000", "image", "img")
+    assert e.value.reason == "asset_invalid"
+
+
+def _list_routes(resp):
+    return [tok(), (("GET", D.API), resp)]
+
+
+def test_find_output_returns_existing_file_id(tmp_path):
+    body = json.dumps({"files": [{"id": "found_id_000001"}]}).encode()
+    d, t = mk(tmp_path, _list_routes((200, {}, body)))
+    assert d.find_output("req_000001.mp4", "folder_id_000") == "found_id_000001"
+    q = t.calls[-1][1]
+    assert "trashed" in q and "req_000001.mp4" in q and "folder_id_000" in q
+
+
+def test_find_output_returns_none_when_absent(tmp_path):
+    d, _ = mk(tmp_path, _list_routes((200, {}, json.dumps({"files": []}).encode())))
+    assert d.find_output("req_000001.mp4", "folder_id_000") is None
+
+
+def test_find_output_surfaces_quota_errors(tmp_path):
+    quota = (403, {}, json.dumps({"error": {"errors": [{"reason": "rateLimitExceeded"}]}}).encode())
+    d, _ = mk(tmp_path, _list_routes(quota))
+    with pytest.raises(RenderError) as e:
+        d.find_output("req_000001.mp4", "folder_id_000")
+    assert e.value.reason == "drive_quota"
+
+
+@pytest.mark.parametrize("name,folder", [("a'b.mp4", "folder_id_000"), ("x.mp4", "bad folder'"), ("", "folder_id_000"), ("x.mp4", "folder_id_000\n")])
+def test_find_output_rejects_unsafe_arguments(tmp_path, name, folder):
+    d, t = mk(tmp_path, _list_routes((200, {}, b"{}")))
+    with pytest.raises(RenderError):
+        d.find_output(name, folder)
+    assert not any(c[0] == "GET" for c in t.calls)  # query injection never reaches Drive
