@@ -147,3 +147,17 @@ def test_cancel_reporter_workflow_policy():
 def test_render_yml_does_not_claim_lossless_queueing():
     text = (W / "render.yml").read_text().lower()
     assert "never drop" not in text and "does not make queueing lossless" in text and "render-cancelled.yml" in text
+
+
+def test_callback_source_distinguishes_the_reporter_from_the_in_run_notify_job():
+    base = {"RENDER_RESULT": "cancelled", "RUN_TITLE": TITLE, "TARGET_RUN_ID": "777", "TARGET_RUN_ATTEMPT": "1"}
+    assert notify.build_payload(base)["source"] == "notify"
+    assert notify.build_payload({**base, "CALLBACK_SOURCE": "reporter"})["source"] == "reporter"
+    with pytest.raises(ValueError):
+        notify.build_payload({**base, "CALLBACK_SOURCE": "anything-else"})
+
+
+def test_reporter_workflow_declares_its_source_and_render_yml_does_not():
+    step = [s for s in load("render-cancelled.yml")["jobs"]["report"]["steps"] if "run" in s][0]
+    assert step["env"]["CALLBACK_SOURCE"] == "reporter"
+    assert "CALLBACK_SOURCE" not in (W / "render.yml").read_text()
