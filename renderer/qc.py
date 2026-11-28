@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 
 from .errors import RenderError
 from .media import decoded_duration, probe, run
@@ -28,7 +29,7 @@ def _loudness(path: str) -> tuple[float, float]:
     return float(i.group(1)), float(pk.group(1))
 
 
-def _gray_crop(path: str, t: float, w: int, h: int, y0: int, y1: int) -> bytes:
+def _gray_crop_raw(path: str, t: float, w: int, h: int, y0: int, y1: int) -> bytes:
     import subprocess
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-ss", f"{t:.3f}",
                         "-i", path, "-frames:v", "1", "-vf", f"crop={w}:{y1 - y0}:0:{y0},format=gray",
@@ -36,6 +37,20 @@ def _gray_crop(path: str, t: float, w: int, h: int, y0: int, y1: int) -> bytes:
     if r.returncode != 0 or not r.stdout:
         _fail("could not sample a frame")
     return r.stdout
+
+
+def _gray_crop(path: str, t: float, w: int, h: int, y0: int, y1: int) -> bytes:
+    try:
+        return _gray_crop_raw(path, t, w, h, y0, y1)
+    except subprocess.TimeoutExpired:
+        _fail("frame sampling timed out")
+
+
+def subtitle_zone(h: int, sz: dict) -> tuple[int, int]:
+    """Pixel rows [y0, y1) that must hold the burned-in subtitles; always inside the frame (safe_zone.bottom may be 0)."""
+    y1 = min(h, h - sz["bottom"] + round(h * 0.01))
+    y0 = max(0, min(y1 - 2, h - sz["bottom"] - round(h * 0.12)))
+    return y0, y1
 
 
 def run_qc(out: str, pre_burn: str, spec: dict, narration_dur: float) -> dict:
@@ -69,7 +84,7 @@ def run_qc(out: str, pre_burn: str, spec: dict, narration_dur: float) -> dict:
         _fail(f"true peak {tp} dBTP exceeds {tpt} dBTP")
     # subtitles are really burned in, inside the safe zone
     sz = spec["safe_zone"]
-    y1, y0 = h - sz["bottom"] + round(h * 0.01), max(0, h - sz["bottom"] - round(h * 0.12))
+    y0, y1 = subtitle_zone(h, sz)
     cues = spec["subtitles"]["cues"]
     picks = {0, len(cues) // 2, len(cues) - 1}
     for idx in sorted(picks):
