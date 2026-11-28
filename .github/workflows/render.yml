@@ -1,72 +1,73 @@
 name: render
+run-name: render ${{ inputs.request_id }}
 
+# Only trigger: a manual / n8n workflow_dispatch. No pull_request, push, schedule or webhook triggers.
+# Inputs are PUBLIC (visible on the run page), so they carry only opaque IDs. The render spec
+# (scenes, headlines, subtitles, asset IDs, provenance) lives in private Google Drive.
 on:
   workflow_dispatch:
     inputs:
       request_id:
-        description: "Non-secret correlation ID (A-Z a-z 0-9 _ -, max 64). Inputs are public."
+        description: "Correlation ID, 16-64 chars of A-Z a-z 0-9 _ - (use >=16 random hex chars)."
         required: true
         type: string
-      image_file_id:
-        description: "Google Drive file ID of the image (jpeg/png). Non-secret; access needs the OAuth secrets."
+      spec_file_id:
+        description: "Google Drive file ID of the private render spec JSON (non-secret)."
         required: true
         type: string
-      audio_file_id:
-        description: "Google Drive file ID of the voiceover (mp3). Non-secret; access needs the OAuth secrets."
-        required: true
-        type: string
-      resolution:
-        required: true
-        type: choice
-        options: ["1080x1920", "720x1280"]
-        default: "1080x1920"
-      fps:
-        required: true
-        type: choice
-        options: ["24", "30"]
-        default: "30"
-      duration:
-        description: "Seconds, 1-60. Must match the voiceover length within 0.5s."
-        required: true
-        type: string
-        default: "30"
 
 permissions:
   contents: read
 
+# One render at a time. A run queued behind another can be superseded by a newer one (GitHub keeps
+# one pending run per group); the n8n watchdog reconciles that case.
+concurrency:
+  group: render
+  cancel-in-progress: false
+
 jobs:
   render:
-    if: github.event_name == 'workflow_dispatch'
+    # Reruns are rejected: a rerun never produces output.
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      output_file_id: ${{ steps.render.outputs.output_file_id }}
+      reason: ${{ steps.render.outputs.reason }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Install FFmpeg, age and jq
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg age jq
+      - name: Install FFmpeg and fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core
 
-      - name: Validate, render, encrypt
+      - name: Validate, render, QC, upload to private Drive
         id: render
         env:
           REQUEST_ID: ${{ inputs.request_id }}
-          IMAGE_FILE_ID: ${{ inputs.image_file_id }}
-          AUDIO_FILE_ID: ${{ inputs.audio_file_id }}
-          RESOLUTION: ${{ inputs.resolution }}
-          FPS: ${{ inputs.fps }}
-          DURATION: ${{ inputs.duration }}
+          SPEC_FILE_ID: ${{ inputs.spec_file_id }}
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
-          RENDER_AGE_RECIPIENT: ${{ secrets.RENDER_AGE_RECIPIENT }}
-        run: bash scripts/render.sh
+          GDRIVE_OUTPUT_FOLDER_ID: ${{ secrets.GDRIVE_OUTPUT_FOLDER_ID }}
+        run: python3 -m renderer.main
 
-      - name: Upload encrypted output (1-day retention)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+  notify:
+    needs: render
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          name: render-${{ steps.render.outputs.job_id }}
-          path: out/*.mp4.age
-          retention-days: 1
-          if-no-files-found: error
-          compression-level: 0
+          persist-credentials: false
+      - name: Report outcome to n8n callback
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          RENDER_RESULT: ${{ needs.render.result }}
+          OUTPUT_FILE_ID: ${{ needs.render.outputs.output_file_id }}
+          REASON: ${{ needs.render.outputs.reason }}
+          N8N_CALLBACK_URL: ${{ secrets.N8N_CALLBACK_URL }}
+          N8N_CALLBACK_TOKEN: ${{ secrets.N8N_CALLBACK_TOKEN }}
+        run: python3 -m renderer.notify
