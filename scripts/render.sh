@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Generic render script. Reads ONLY validated env vars; never evals input.
 #
+# Inputs come from private Google Drive via OAuth (refresh-token flow, scope drive.readonly).
+# There is no unauthenticated URL fetching.
+#
 # Output is encrypted with age (authenticated encryption, ChaCha20-Poly1305) to a
 # PUBLIC recipient key. The runner can encrypt but never decrypt.
 #
@@ -24,16 +27,19 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 
 # ---- 1. Validate inputs (strict allowlists) ----
 [[ "${REQUEST_ID:-}" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || fail "invalid request_id"
-[[ "${SOURCE_REF:-}" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || fail "invalid source_ref"
+[[ "${IMAGE_FILE_ID:-}" =~ ^[A-Za-z0-9_-]{10,100}$ ]] || fail "invalid image_file_id"
+[[ "${AUDIO_FILE_ID:-}" =~ ^[A-Za-z0-9_-]{10,100}$ ]] || fail "invalid audio_file_id"
 case "${RESOLUTION:-}" in 1080x1920|720x1280) ;; *) fail "unsupported resolution" ;; esac
 case "${FPS:-}" in 24|30) ;; *) fail "unsupported fps" ;; esac
 [[ "${DURATION:-}" =~ ^[1-9][0-9]?$ ]] && (( DURATION <= 60 )) || fail "duration must be 1-60"
 
 # ---- 2. Require secrets (never printed); fail closed if absent ----
-[[ -n "${MEDIA_BASE_URL:-}" ]] || fail "MEDIA_BASE_URL secret not configured"
-[[ "$MEDIA_BASE_URL" == https://* ]] || fail "MEDIA_BASE_URL must be https"
+[[ "${GDRIVE_CLIENT_ID:-}" =~ ^[A-Za-z0-9._-]{10,200}$ ]] || fail "GDRIVE_CLIENT_ID secret missing or malformed"
+[[ "${GDRIVE_CLIENT_SECRET:-}" =~ ^[A-Za-z0-9_-]{10,200}$ ]] || fail "GDRIVE_CLIENT_SECRET secret missing or malformed"
+[[ "${GDRIVE_REFRESH_TOKEN:-}" =~ ^[A-Za-z0-9._/-]{10,500}$ ]] || fail "GDRIVE_REFRESH_TOKEN secret missing or malformed"
 [[ "${RENDER_AGE_RECIPIENT:-}" =~ ^age1[a-z0-9]{58}$ ]] || fail "RENDER_AGE_RECIPIENT secret missing or not a valid age public key"
-echo "::add-mask::$MEDIA_BASE_URL"
+echo "::add-mask::$GDRIVE_CLIENT_SECRET"
+echo "::add-mask::$GDRIVE_REFRESH_TOKEN"
 
 # ---- 3. Unique job ID and private work dir ----
 JOB_ID="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-$REQUEST_ID"
@@ -49,14 +55,42 @@ REQ_TOL=0.5     # source voiceover vs requested duration
 PAD_TOL=0.10    # AAC/MP3 encoder delay + padding between source and output audio
 TAIL_DB=-50     # trailing audio beyond the output end must be quieter than this
 
-# ---- 4. Fetch fixed-name inputs from the private store ----
-fetch() {
-  curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 \
-    --max-filesize 104857600 --max-time 120 \
-    -o "$WORK/$1" "${MEDIA_BASE_URL%/}/$SOURCE_REF/$1" || fail "could not fetch $1"
+# ---- 4. Fetch inputs from private Google Drive (OAuth; no unauthenticated URLs) ----
+CURL_COMMON=(--fail --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 120)
+
+# Exchange the refresh token for a short-lived access token.
+# Credentials go through a private config file, never argv or logs.
+cat > "$WORK/token.conf" <<EOF
+url = "https://oauth2.googleapis.com/token"
+data-urlencode = "client_id=$GDRIVE_CLIENT_ID"
+data-urlencode = "client_secret=$GDRIVE_CLIENT_SECRET"
+data-urlencode = "refresh_token=$GDRIVE_REFRESH_TOKEN"
+data-urlencode = "grant_type=refresh_token"
+EOF
+ACCESS_TOKEN="$(curl "${CURL_COMMON[@]}" --config "$WORK/token.conf" | jq -r '.access_token // empty')" \
+  || fail "could not obtain Google Drive access token"
+rm -f "$WORK/token.conf"
+[[ "$ACCESS_TOKEN" =~ ^[A-Za-z0-9._-]{20,2048}$ ]] || fail "Google token response invalid"
+echo "::add-mask::$ACCESS_TOKEN"
+printf 'header = "Authorization: Bearer %s"\n' "$ACCESS_TOKEN" > "$WORK/auth.conf"
+
+# drive_fetch <file_id> <output_name> <allowed mime types, space separated>
+drive_fetch() {
+  local id="$1" name="$2" mimes="$3" meta mime size
+  meta="$(curl "${CURL_COMMON[@]}" --config "$WORK/auth.conf" \
+    "https://www.googleapis.com/drive/v3/files/$id?fields=mimeType,size&supportsAllDrives=true")" \
+    || fail "could not read Drive metadata for $name"
+  mime="$(jq -r '.mimeType // empty' <<<"$meta")"
+  size="$(jq -r '.size // empty' <<<"$meta")"
+  [[ " $mimes " == *" $mime "* ]] || fail "$name has an unsupported Drive mime type"
+  [[ "$size" =~ ^[0-9]+$ ]] && (( size > 0 && size <= 104857600 )) || fail "$name size missing or out of range"
+  curl "${CURL_COMMON[@]}" --max-filesize 104857600 --config "$WORK/auth.conf" -o "$WORK/$name" \
+    "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true" \
+    || fail "could not download $name"
 }
-fetch image.jpg
-fetch audio.mp3
+drive_fetch "$IMAGE_FILE_ID" image.jpg "image/jpeg image/png"
+drive_fetch "$AUDIO_FILE_ID" audio.mp3 "audio/mpeg audio/mp3"
+rm -f "$WORK/auth.conf"
 
 # ---- 5. Validate media ----
 probe() { ffprobe -v error -protocol_whitelist file -select_streams "$1" -show_entries "$2" -of csv=s=x:p=0 "$3"; }
