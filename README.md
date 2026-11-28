@@ -42,6 +42,6 @@ Spec-driven multi-scene renderer, private-Drive delivery and authenticated callb
 
 ### Reliability notes
 
-- Concurrency is per `request_id`, so a newer dispatch never replaces a queued render. A duplicate dispatch of the same `request_id` reuses the first output (`<request_id>.mp4`); a changed spec needs a new `request_id`.
-- The callback is retried 5 times with capped backoff (honours `Retry-After`) and carries a stable `X-CFHQ-Idempotency-Key`; the receiver must treat terminal states as final.
+- Concurrency is per `request_id`, so different requests never replace each other. It is not lossless: a third dispatch of the same `request_id` cancels the pending second run before any job starts. Such cancelled-while-queued runs (and startup failures) are reported by `render-cancelled.yml` (a `workflow_run` reporter that works only from `main`), and the n8n watchdog must reconcile anything still non-terminal; the dispatcher must dispatch each `request_id` at most once. A duplicate dispatch of an already-rendered `request_id` reuses the first output (`<request_id>.mp4`); a changed spec needs a new `request_id`.
+- The callback is retried 5 times with capped backoff (honours `Retry-After`) and carries a stable `X-CFHQ-Idempotency-Key`; the receiver must treat terminal states as final. If delivery still fails the notify job fails visibly. See docs/ARCHITECTURE.md for the terminal-state matrix.
 - Drive reads are limited to the input folder (`asset_forbidden` otherwise) and to a 400 MB total download budget per render.
