@@ -10,6 +10,8 @@ MAX_IMG_PX = 4096
 MIN_IMG_PX = 256
 NARRATION_MIN_S, NARRATION_MAX_S = 1.0, 60.0
 AUDIO_CODECS = {"mp3", "pcm_s16le", "pcm_s24le"}
+IMAGE_FORMATS = {"image2", "png_pipe", "jpeg_pipe"}  # plain image files only (no playlists or other containers)
+AUDIO_FORMATS = {"mp3", "wav"}
 MAX_VIDEO_S = 120.0
 
 
@@ -54,6 +56,8 @@ def validate_image(path: str, mime: str) -> tuple[int, int]:
     if len(vs) != 1:
         raise RenderError("asset_invalid", "image must have exactly one video stream")
     codec = vs[0].get("codec_name")
+    if (info.get("format", {}).get("format_name") or "") not in IMAGE_FORMATS:
+        raise RenderError("asset_invalid", "image container is not a plain jpeg/png file")
     if (mime == "image/jpeg" and codec != "mjpeg") or (mime == "image/png" and codec != "png"):
         raise RenderError("asset_invalid", "image content does not match its Drive mime type")
     w, h = int(vs[0].get("width", 0)), int(vs[0].get("height", 0))
@@ -88,6 +92,8 @@ def validate_narration(path: str, mime: str) -> float:
     if len(a) != 1 or _streams(info, "video"):
         raise RenderError("narration_invalid", "narration must be a single audio stream")
     codec = a[0].get("codec_name")
+    if (info.get("format", {}).get("format_name") or "") not in AUDIO_FORMATS:
+        raise RenderError("narration_invalid", "narration container must be plain mp3 or wav")
     if codec not in AUDIO_CODECS:
         raise RenderError("narration_invalid", "unsupported audio codec")
     is_mp3_mime = mime in ("audio/mpeg", "audio/mp3")
