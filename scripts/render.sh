@@ -14,6 +14,9 @@
 #      age authenticates every chunk; any tampering or wrong key makes it exit
 #      non-zero. Discard any output on failure and never use a partial file.
 #   4. Delete the plaintext and key material from the consumer after delivery.
+#
+# Audio duration is measured by DECODING (not container metadata), so encoder
+# delay/padding and missing VBR headers do not cause false rejections.
 set -euo pipefail
 umask 077
 
@@ -41,6 +44,11 @@ W="${RESOLUTION%x*}"; H="${RESOLUTION#*x}"
 echo "job_id=$JOB_ID" >> "${GITHUB_OUTPUT:?}"
 echo "Job: $JOB_ID ($RESOLUTION, ${FPS}fps, ${DURATION}s)"
 
+# Tolerances (seconds)
+REQ_TOL=0.5     # source voiceover vs requested duration
+PAD_TOL=0.10    # AAC/MP3 encoder delay + padding between source and output audio
+TAIL_DB=-50     # trailing audio beyond the output end must be quieter than this
+
 # ---- 4. Fetch fixed-name inputs from the private store ----
 fetch() {
   curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-redirs 0 \
@@ -50,21 +58,24 @@ fetch() {
 fetch image.jpg
 fetch audio.mp3
 
-# ---- 5. Validate media with ffprobe ----
+# ---- 5. Validate media ----
 probe() { ffprobe -v error -protocol_whitelist file -select_streams "$1" -show_entries "$2" -of csv=s=x:p=0 "$3"; }
+# Exact decoded audio duration in seconds (gapless-aware).
+decoded_duration() {
+  ffmpeg -nostdin -v error -protocol_whitelist file -i "$1" -vn -f null -progress pipe:1 -nostats - \
+    | awk -F= '$1=="out_time_us" && $2 ~ /^[0-9]+$/ {t=$2} END{printf "%.3f", t/1e6}'
+}
 IMG_CODEC="$(probe v:0 stream=codec_name "$WORK/image.jpg")"
 [[ "$IMG_CODEC" == "mjpeg" || "$IMG_CODEC" == "png" ]] || fail "image must be jpeg or png"
 IMG_DIM="$(probe v:0 stream=width,height "$WORK/image.jpg")"
 IW="${IMG_DIM%x*}"; IH="${IMG_DIM#*x}"
 (( IW >= 256 && IW <= 4096 && IH >= 256 && IH <= 4096 )) || fail "image dimensions out of range"
 [[ "$(probe a:0 stream=codec_name "$WORK/audio.mp3")" == "mp3" ]] || fail "audio must be mp3"
-A_DUR="$(probe a:0 stream=duration "$WORK/audio.mp3" || true)"
-[[ -n "$A_DUR" && "$A_DUR" != "N/A" ]] || A_DUR="$(ffprobe -v error -protocol_whitelist file -show_entries format=duration -of csv=p=0 "$WORK/audio.mp3")"
+A_DUR="$(decoded_duration "$WORK/audio.mp3")"
 
-# The full voiceover must be preserved: no truncation, no silent tail.
-# Audio length must match the requested duration within 0.5s, otherwise fail.
-awk -v d="$A_DUR" -v m="$DURATION" 'BEGIN{ x=d-m; if (x<0) x=-x; exit !(d>0 && x<=0.5) }' \
-  || fail "audio duration ($A_DUR s) must match requested duration ($DURATION s) within 0.5s; refusing to truncate or pad"
+# Voiceover must match the requested duration (no truncation, no silent tail).
+awk -v d="$A_DUR" -v m="$DURATION" -v t="$REQ_TOL" 'BEGIN{ x=d-m; if (x<0) x=-x; exit !(d>0 && x<=t) }' \
+  || fail "audio duration ($A_DUR s) must match requested duration ($DURATION s) within ${REQ_TOL}s; refusing to truncate or pad"
 
 # ---- 6. Render (fixed argv, no shell interpolation of input) ----
 # No -t: output length follows the audio (-shortest ends the looped image with the audio).
@@ -77,10 +88,23 @@ ffmpeg -nostdin -hide_banner -loglevel error -protocol_whitelist file \
 # ---- 7. Validate output: dimensions, and audio fully preserved ----
 [[ "$(probe v:0 stream=width,height "$WORK/render.mp4")" == "${W}x${H}" ]] || fail "output dimensions mismatch"
 O_DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$WORK/render.mp4")"
-OA_DUR="$(probe a:0 stream=duration "$WORK/render.mp4")"
-awk -v o="$O_DUR" -v oa="$OA_DUR" -v a="$A_DUR" 'BEGIN{
-  x=o-a; if (x<0) x=-x; y=oa-a; if (y<0) y=-y; exit !(x<=0.5 && y<=0.25) }' \
-  || fail "output duration does not match voiceover (video $O_DUR s, audio $OA_DUR s, source audio $A_DUR s)"
+OA_DUR="$(decoded_duration "$WORK/render.mp4")"
+awk -v o="$O_DUR" -v a="$A_DUR" -v t="$REQ_TOL" 'BEGIN{ x=o-a; if (x<0) x=-x; exit !(x<=t) }' \
+  || fail "video length ($O_DUR s) does not match voiceover ($A_DUR s)"
+# No silent tail: output audio may not run longer than source by more than padding.
+awk -v oa="$OA_DUR" -v a="$A_DUR" -v t="$PAD_TOL" 'BEGIN{ exit !(oa-a<=t) }' \
+  || fail "output audio ($OA_DUR s) is longer than voiceover ($A_DUR s): silent tail"
+# No truncation: any source audio beyond the output end must be inaudible.
+if awk -v oa="$OA_DUR" -v a="$A_DUR" 'BEGIN{ exit !(a-oa>0.01) }'; then
+  awk -v oa="$OA_DUR" -v a="$A_DUR" -v t="$PAD_TOL" 'BEGIN{ exit !(a-oa<=t) }' \
+    || fail "output audio ($OA_DUR s) is shorter than voiceover ($A_DUR s): truncated"
+  TAIL_MAX="$(ffmpeg -nostdin -hide_banner -loglevel info -protocol_whitelist file -ss "$OA_DUR" -i "$WORK/audio.mp3" -vn -af volumedetect -f null - 2>&1 \
+    | awk '/max_volume:/{print $5}')"
+  if [[ -n "$TAIL_MAX" ]]; then
+    awk -v v="$TAIL_MAX" -v lim="$TAIL_DB" 'BEGIN{ exit !(v<=lim) }' \
+      || fail "audible voiceover content (max ${TAIL_MAX} dB) lost at the end of the output"
+  fi
+fi
 
 # ---- 8. Encrypt (authenticated, age); only ciphertext leaves the runner ----
 age -r "$RENDER_AGE_RECIPIENT" -o "$OUT/$JOB_ID.mp4.age" "$WORK/render.mp4"
