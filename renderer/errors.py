@@ -21,6 +21,7 @@ REASONS = (
     "drive_quota",
     "not_configured",
     "rerun_rejected",
+    "cancelled",
     "unexpected",
 )
 
