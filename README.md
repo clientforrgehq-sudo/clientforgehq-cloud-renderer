@@ -32,4 +32,4 @@ Private content (scripts, prompts, audio, video, personal data, real render mani
 
 ## Current status
 
-Repository foundation only. The rendering workflow is not yet implemented.
+Phase 1 (manual workflow_dispatch FFmpeg render, encrypted 1-day artifact output) is implemented on a review branch and has not been run. Required secrets (MEDIA_BASE_URL, RENDER_ENCRYPTION_KEY) are not configured and n8n is not connected.
