@@ -30,7 +30,7 @@ def probe(path):
 
 def write_mp4(drive, tmp_path):
     p = tmp_path / "result.mp4"
-    p.write_bytes(drive.uploads[f"{JOB}.mp4"][2])
+    p.write_bytes(drive.uploads[f"{REQ}.mp4"][2])
     return str(p)
 
 
@@ -43,10 +43,10 @@ def test_happy_path_wav_multiscene(tmp_path, files, spec):
     assert v["r_frame_rate"] == "24/1" and a["codec_name"] == "aac" and a["sample_rate"] == "48000"
     assert float(info["format"]["duration"]) == pytest.approx(6.0, abs=0.15)
     # uploaded into the private output folder; manifest first, MP4 last
-    assert list(drive.uploads) == [f"{JOB}.manifest.json", f"{JOB}.mp4"]
+    assert list(drive.uploads) == [f"{REQ}.manifest.json", f"{REQ}.mp4"]
     assert {u[1] for u in drive.uploads.values()} == {FOLDER}
-    assert res["output_file_id"] == drive.uploads[f"{JOB}.mp4"][0]
-    man = json.loads(drive.uploads[f"{JOB}.manifest.json"][2])
+    assert res["output_file_id"] == drive.uploads[f"{REQ}.mp4"][0]
+    man = json.loads(drive.uploads[f"{REQ}.manifest.json"][2])
     assert man["fallback_scenes"] == {} and man["qc"]["subtitle_samples_checked"] == 3
     assert {p["asset"] for p in man["provenance"]} == {"nar", "logo", "img1", "vid1", "img2"}
     assert "Hook line" not in json.dumps(man)  # manifest never carries creative text
@@ -55,7 +55,7 @@ def test_happy_path_wav_multiscene(tmp_path, files, spec):
 def test_happy_path_mp3_narration(tmp_path, files, spec, media):
     files[FID["nar"]] = (media["nar_mp3"], "audio/mpeg")
     res, drive = go(tmp_path, files, spec)
-    assert res["output_file_id"] and f"{JOB}.mp4" in drive.uploads
+    assert res["output_file_id"] and f"{REQ}.mp4" in drive.uploads
 
 
 def test_missing_media_falls_back_and_is_recorded(tmp_path, files, spec):
@@ -150,3 +150,39 @@ def test_subtitles_visible_and_logo_composited(tmp_path, files, spec):
     logo = "120:120:540:130"  # top-right inside safe zone
     a, b = frame(out, 1.3, logo), frame(str(joined), 1.3, logo)
     assert sum(abs(x - y) for x, y in zip(a, b)) / len(a) > 10
+
+
+def test_existing_output_is_reused_without_rendering(tmp_path, files, spec, monkeypatch):
+    """A retried or duplicate dispatch of the same request must not render or upload a second time."""
+    import renderer.pipeline as P
+    drive, work = make_drive(tmp_path, files, spec)
+    drive.uploads[f"{REQ}.mp4"] = ("existing_file_id_01", FOLDER, b"already rendered")
+    monkeypatch.setattr(P, "render_video", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not render")))
+    res = run_pipeline(drive, FID["spec"], REQ, JOB, work, FOLDER, str(tmp_path / "out"))
+    assert res["output_file_id"] == "existing_file_id_01" and res["reused"] is True
+    assert drive.fetched == [FID["spec"]]  # only the spec was downloaded
+    assert drive.upload_log == []
+
+
+def test_output_in_another_folder_is_not_reused(tmp_path, files, spec):
+    drive, work = make_drive(tmp_path, files, spec)
+    drive.uploads[f"{REQ}.mp4"] = ("other_file_id_0001", "some_other_folder", b"x")
+    res = run_pipeline(drive, FID["spec"], REQ, JOB, work, FOLDER, str(tmp_path / "out"))
+    assert res["output_file_id"] != "other_file_id_0001" and "reused" not in res
+    assert drive.upload_log == [f"{REQ}.manifest.json", f"{REQ}.mp4"]
+
+
+def test_unapproved_spec_is_not_reused_even_if_an_output_exists(tmp_path, files, spec):
+    spec["approved_for_render"] = False
+    drive, work = make_drive(tmp_path, files, spec)
+    drive.uploads[f"{REQ}.mp4"] = ("existing_file_id_01", FOLDER, b"x")
+    with pytest.raises(RenderError) as e:
+        run_pipeline(drive, FID["spec"], REQ, JOB, work, FOLDER, str(tmp_path / "out"))
+    assert e.value.reason == "not_approved"
+
+
+def test_retry_after_partial_upload_does_not_duplicate_the_manifest(tmp_path, files, spec):
+    drive, work = make_drive(tmp_path, files, spec)
+    drive.uploads[f"{REQ}.manifest.json"] = ("manifest_file_id_1", FOLDER, b"{}")
+    res = run_pipeline(drive, FID["spec"], REQ, JOB, work, FOLDER, str(tmp_path / "out"))
+    assert drive.upload_log == [f"{REQ}.mp4"] and res["output_file_id"]
