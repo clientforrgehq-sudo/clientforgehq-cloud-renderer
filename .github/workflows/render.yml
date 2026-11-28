@@ -19,10 +19,12 @@ on:
 permissions:
   contents: read
 
-# One render at a time. A run queued behind another can be superseded by a newer one (GitHub keeps
-# one pending run per group); the n8n watchdog reconciles that case.
+# One concurrency group PER request_id. A single global group would let a newer dispatch REPLACE a queued run
+# (GitHub keeps only one pending run per group), losing that job with no callback. Per-request groups never drop a
+# queued render; a duplicate dispatch of the same request_id is serialised and then reuses the existing output
+# (idempotent). Overall parallelism is bounded by GitHub runner limits, which queue extra jobs rather than drop them.
 concurrency:
-  group: render
+  group: render-${{ inputs.request_id }}
   cancel-in-progress: false
 
 jobs:
@@ -51,13 +53,14 @@ jobs:
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           GDRIVE_OUTPUT_FOLDER_ID: ${{ secrets.GDRIVE_OUTPUT_FOLDER_ID }}
+          GDRIVE_INPUT_FOLDER_ID: ${{ secrets.GDRIVE_INPUT_FOLDER_ID }}
         run: python3 -m renderer.main
 
   notify:
     needs: render
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
