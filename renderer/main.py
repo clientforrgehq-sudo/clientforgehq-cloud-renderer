@@ -17,7 +17,7 @@ from .errors import RenderError
 from .pipeline import run_pipeline
 from .spec import FILE_ID_RE, ID_RE
 
-SECRET_RE = re.compile(r"^[\x21-\x7e]{10,2048}$")
+SECRET_RE = re.compile(r"^[\x21-\x7e]{10,2048}\Z")
 
 
 def _emit(key: str, value: str):
@@ -44,11 +44,16 @@ def main(env=os.environ) -> int:
             raise RenderError("not_configured", "invalid spec_file_id")
         secrets = {k: env.get(k, "") for k in ("GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET", "GDRIVE_REFRESH_TOKEN")}
         folder = env.get("GDRIVE_OUTPUT_FOLDER_ID", "")
+        inbox = env.get("GDRIVE_INPUT_FOLDER_ID", "")
         for k, v in secrets.items():
             if not SECRET_RE.match(v):
                 raise RenderError("not_configured", f"{k} missing or malformed")
         if not FILE_ID_RE.match(folder):
             raise RenderError("not_configured", "GDRIVE_OUTPUT_FOLDER_ID missing or malformed")
+        if not FILE_ID_RE.match(inbox):
+            raise RenderError("not_configured", "GDRIVE_INPUT_FOLDER_ID missing or malformed")
+        if inbox == folder:
+            raise RenderError("not_configured", "input and output folders must differ")
         for k in ("GDRIVE_CLIENT_SECRET", "GDRIVE_REFRESH_TOKEN"):
             _mask(secrets[k])
         run_id = env.get("GITHUB_RUN_ID", "0")
@@ -57,7 +62,7 @@ def main(env=os.environ) -> int:
         os.chmod(work, 0o700)
         try:
             drive = Drive(secrets["GDRIVE_CLIENT_ID"], secrets["GDRIVE_CLIENT_SECRET"],
-                          secrets["GDRIVE_REFRESH_TOKEN"], work)
+                          secrets["GDRIVE_REFRESH_TOKEN"], work, input_folder_id=inbox)
             res = run_pipeline(drive, spec_file_id, request_id, job_id, work, folder, os.path.join(work, "out"))
         finally:
             shutil.rmtree(work, ignore_errors=True)
