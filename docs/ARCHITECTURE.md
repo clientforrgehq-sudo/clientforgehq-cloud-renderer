@@ -6,7 +6,7 @@ Cloud-only. No laptop, no Docker, no local FFmpeg, no self-hosted runner, $0 (st
 n8n (copy of Starter, M10)                GitHub Actions (this repo)                 private Google Drive
  Build Render Spec -> upload spec.json ------------------------------------------>  spec + assets (inbox)
  dispatch render.yml {request_id, spec_file_id} --> render job: validate -> fetch -> render -> QC -> upload --> output folder
- Data Table job row  <--- notify job: POST {request_id, run_id, run_attempt, conclusion, reason, output_file_id}
+ Data Table job row  <--- notify job: POST {request_id, run_id, run_attempt, conclusion, reason, source, output_file_id, ts}
  Render Callback workflow -> verify -> Slack "review ready" (Drive link) / failure
  Watchdog (Wait 20 min) -> GET run -> reconcile if no callback
 ```
@@ -50,7 +50,7 @@ Never forwarded: M10 `job.ffmpeg_args` (the renderer accepts no commands). Spec 
 
 - Output names are deterministic: <request_id>.mp4 and <request_id>.manifest.json. Before rendering, pipeline.py asks Drive (find_output) whether the MP4 already exists in the output folder; if so it returns it (reused) without rendering or uploading. The spec is still fetched and validated first, so an unapproved spec never reuses an output. The manifest is uploaded only if absent, so a retry after a partial upload adds only the missing MP4. The MP4 is only ever uploaded after QC passed.
 - A changed spec for an already-rendered request_id will NOT re-render; use a new request_id.
-- Concurrency groups are per request_id: they stop two runs of the SAME request rendering at once and stop different requests replacing each other. They are NOT lossless: GitHub keeps one pending run per group, so a third dispatch of one request_id cancels the pending second run before any job starts. Run 1 and the replacing run still report for that request_id, and a successful run 1 output is reused.
+- Concurrency groups are per request_id: they stop two runs of the SAME request rendering at once and stop different requests replacing each other. They are NOT lossless: GitHub keeps one pending run per group, so a third dispatch of one request_id cancels the pending second run before any job starts. The replaced pending run is reported as cancelled by render-cancelled.yml (source reporter); the running run and the newest run report normally, and a successful earlier output is reused.
 - Runs that end without their notify job (cancelled while queued, cancelled by a person, startup_failure) are reported by .github/workflows/render-cancelled.yml: a workflow_run reporter that posts conclusion cancelled (reason cancelled) or failure for the ORIGINAL run id, with the request_id taken from the run title (render plus request_id) after strict validation. It only takes effect once merged to main (workflow_run runs from the default branch). That GitHub emits workflow_run for a run cancelled while pending is an assumption not yet observed here, so the n8n watchdog stays mandatory.
 - Callback delivery: 5 attempts, backoff 2/4/8/16 s (cap 30 s), Retry-After honoured up to 60 s, 4xx other than 429 not retried; the notify job has a 10 minute timeout. If delivery still fails the job fails visibly and the watchdog is the backstop.
 - Drive reads are restricted to the input folder (GDRIVE_INPUT_FOLDER_ID, flat, must differ from the output folder): a file whose parents do not include it is refused with asset_forbidden before download. Total download budget per render: 400 MB.
@@ -61,13 +61,13 @@ Never forwarded: M10 `job.ffmpeg_args` (the renderer accepts no commands). Spec 
 ## n8n integration contract (to build in the M10 *copy*)
 1. `Prep Render Request`: `request_id` = 16+ random hex; build the spec JSON from M10 output; upload spec + assets to the Drive inbox.
 2. `GitHub Dispatch` (`POST .../actions/workflows/render.yml/dispatches`, `ref: main`, inputs `request_id`, `spec_file_id`; use `return_run_details` if available, else match by run title `render <request_id>`). No auto-retry on 5xx/timeouts (could double-dispatch).
-3. Data Table row `claimed -> dispatched -> succeeded|failed|cancelled|timed_out`; terminal states immutable. Data Tables have no compare-and-set, so in-flight protection is best-effort; the hard guarantee is the Actions concurrency group.
-4. `Render Callback` webhook: Header Auth `X-CFHQ-Token`; ignore `run_attempt > 1` and unknown/duplicate callbacks; confirm via `GET /actions/runs/{id}`; Slack the Drive link.
+Data Table row (key request_id): claimed -> dispatched -> succeeded|failed|cancelled|timed_out; terminal states are immutable and no callback may move a row backwards. Data Tables have no compare-and-set, so in-flight protection is best-effort; the hard guarantee is the Actions concurrency group.
+Render Callback webhook: Header Auth X-CFHQ-Token; apply the state-transition contract below exactly; confirm via GET /actions/runs/{id}; Slack the Drive link.
 5. Watchdog: Wait 20 min, if row non-terminal GET the run and reconcile; alert past 40 min, never auto-cancel.
 6. Keep `RENDER_WORKER_CONFIGURED = false` until explicitly approved. No Instagram publishing nodes.
 
 Repository secrets: GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN (scopes drive.readonly + drive.file; consent screen must be In production or the token expires in 7 days), GDRIVE_OUTPUT_FOLDER_ID, GDRIVE_INPUT_FOLDER_ID, N8N_CALLBACK_URL, N8N_CALLBACK_TOKEN.
-Known limit: a run queued behind another can be replaced by a newer one and ends `cancelled` without a callback; the watchdog covers it.
+Known limit: a run queued behind another can be replaced by a newer one and its notify job never starts; after merge render-cancelled.yml reports it (source `reporter`), and where GitHub emits no event the n8n watchdog is the only cover.
 
 ## Terminal-state matrix (every accepted request must end in one of these)
 
@@ -77,3 +77,29 @@ Known limit: a run queued behind another can be replaced by a newer one and ends
 - Callback undeliverable after 5 attempts, or a reporter unavailable: the notify job fails visibly and the n8n watchdog (GET the run, reconcile) must close the request. The watchdog is not built yet, so until it exists such a request can stay non-terminal.
 - Dispatcher rules (n8n, not built): claim the request_id row BEFORE dispatching; dispatch each request_id at most once; never auto-retry a dispatch on 5xx or timeout; the row is terminal only on a verified callback for the tracked run id or by watchdog reconciliation; a cancelled callback for a run id the row does not track is informational.
 - A failed or cancelled first run publishes nothing a later run could mistake for a result: the MP4 is uploaded last, after QC and the manifest, so a retry of the same request_id re-renders (nothing to reuse) or only completes the missing upload (covered by tests).
+
+
+## Callback contract (n8n state transitions)
+
+Payload (all fields always present): request_id, run_id, run_attempt, conclusion (success|failure|cancelled|skipped), reason (fixed enum), source (notify|reporter), output_file_id (empty unless success), ts. Header X-CFHQ-Idempotency-Key = request_id:run_id:run_attempt. source is NOT part of the key: the in-run notify job and the workflow_run reporter describe the same run, so their callbacks collapse into one. source says who reported; it never decides precedence.
+
+Row states: claimed -> dispatched -> succeeded | failed | cancelled | timed_out. Row fields: request_id (unique), tracked_run_id, state, terminal_run_id, seen_keys. Only forward moves are allowed; a terminal state is final.
+
+Evaluate every callback in this order and stop at the first matching rule. All handled outcomes (applied, duplicate, ignored) answer HTTP 200 so the sender does not retry; only rules 1 and 2 and a transient n8n failure return a non-2xx code.
+
+1. Bad or missing X-CFHQ-Token: 401, no state change.
+2. Schema or enum invalid, or the idempotency header differs from request_id:run_id:run_attempt: 400, no state change.
+3. Key already in seen_keys: duplicate, 200, no change. Otherwise record the key.
+4. No row for request_id: untracked request, 200, alert only; never create a row from a callback.
+5. run_attempt is not 1: reruns are rejected, 200, ignore.
+6. Row already terminal: stale or late, 200, no change. If the conclusion differs from the stored one, log a conflict alert; never overwrite.
+7. Row has a tracked_run_id and run_id differs: untracked run (an earlier or replaced run of the same request), 200, informational only, no change.
+8. Verify by GET /actions/runs/{run_id}: the run must exist, event workflow_dispatch, display title render plus request_id. For source notify the run may still be in progress (the notify job runs inside it). For source reporter the run must be completed with conclusion cancelled or startup_failure. A mismatch is ignored with an alert. If tracked_run_id is empty (callback beat the dispatch bookkeeping), a verified run id is adopted as tracked_run_id.
+9. Apply: success with a non-empty output_file_id -> succeeded; failure or skipped -> failed; cancelled -> cancelled. A success without output_file_id is treated as failed. Re-read the row immediately before the write and write only if it is still non-terminal (Data Tables have no compare-and-set, so a narrow race remains; both writers describe the same run).
+
+Out-of-order and stale handling:
+- ts is informational and is never used to order writes; the first accepted verified callback for the tracked run wins.
+- The dispatch node may write dispatched only when the row is still claimed; it can never overwrite a terminal state set by an early callback.
+- A reporter callback (cancelled) that arrives after a notify callback, or the reverse, is a duplicate of the same run (same key) and changes nothing.
+- A callback for a run the row does not track is informational, including a cancelled report for a replaced pending run.
+- Watchdog: for a non-terminal row past its deadline, GET the tracked run; if completed, map success to succeeded only when the output exists in Drive, failure to failed, cancelled to cancelled, a timed-out run to timed_out; apply only if the row is still non-terminal and the run id is the tracked one. A run still queued or in progress past the hard limit is alerted, never auto-cancelled.
