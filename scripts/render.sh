@@ -98,9 +98,14 @@ awk -v oa="$OA_DUR" -v a="$A_DUR" -v t="$PAD_TOL" 'BEGIN{ exit !(oa-a<=t) }' \
 if awk -v oa="$OA_DUR" -v a="$A_DUR" 'BEGIN{ exit !(a-oa>0.01) }'; then
   awk -v oa="$OA_DUR" -v a="$A_DUR" -v t="$PAD_TOL" 'BEGIN{ exit !(a-oa<=t) }' \
     || fail "output audio ($OA_DUR s) is shorter than voiceover ($A_DUR s): truncated"
-  TAIL_MAX="$(ffmpeg -nostdin -hide_banner -loglevel info -protocol_whitelist file -ss "$OA_DUR" -i "$WORK/audio.mp3" -vn -af volumedetect -f null - 2>&1 \
-    | awk '/max_volume:/{print $5}')"
-  if [[ -n "$TAIL_MAX" ]]; then
+  # Fail closed: if the discarded audio cannot be measured, the run fails.
+  if ! TAIL_OUT="$(ffmpeg -nostdin -hide_banner -loglevel info -protocol_whitelist file -ss "$OA_DUR" -i "$WORK/audio.mp3" -vn -af volumedetect -f null - 2>&1)"; then
+    fail "could not analyse discarded voiceover audio"
+  fi
+  TAIL_MAX="$(printf '%s\n' "$TAIL_OUT" | awk '/max_volume:/{print $5}' | tail -n 1)"
+  [[ "$TAIL_MAX" == "-inf" || "$TAIL_MAX" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] \
+    || fail "could not measure the voiceover audio discarded at the end of the output"
+  if [[ "$TAIL_MAX" != "-inf" ]]; then
     awk -v v="$TAIL_MAX" -v lim="$TAIL_DB" 'BEGIN{ exit !(v<=lim) }' \
       || fail "audible voiceover content (max ${TAIL_MAX} dB) lost at the end of the output"
   fi
