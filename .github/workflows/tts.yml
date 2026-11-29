@@ -46,7 +46,9 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
 
       - name: Install pinned TTS dependencies (hash-checked)
-        run: python3 -m venv .venv && .venv/bin/pip install --quiet --require-hashes -r requirements-tts.txt
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --require-hashes --no-deps --only-binary=:all: -r requirements-tts.txt
 
       - name: Validate spec, synthesize with Kokoro, QC, upload to private Drive
         id: tts
@@ -76,6 +78,6 @@ jobs:
           OUTPUT_FILE_ID: ${{ needs.tts.outputs.output_file_id }}
           QC_MANIFEST_FILE_ID: ${{ needs.tts.outputs.qc_manifest_file_id }}
           REASON: ${{ needs.tts.outputs.reason }}
-          N8N_CALLBACK_URL: ${{ secrets.N8N_CALLBACK_URL }}
-          N8N_CALLBACK_TOKEN: ${{ secrets.N8N_CALLBACK_TOKEN }}
+          N8N_TTS_CALLBACK_URL: ${{ secrets.N8N_TTS_CALLBACK_URL }}
+          N8N_TTS_CALLBACK_TOKEN: ${{ secrets.N8N_TTS_CALLBACK_TOKEN }}
         run: python3 -m tts.notify
