@@ -1,0 +1,36 @@
+name: render-cancelled
+run-name: report ended render ${{ github.event.workflow_run.id }}
+
+# Reports render runs that ended WITHOUT reaching their notify job: cancelled while still queued (for example replaced by a
+# newer dispatch of the same request_id), cancelled by a person, or startup_failure. Without this the request would only be
+# reconciled by the n8n watchdog. The run title ("render <request_id>") is validated in code before it is used; nothing from
+# the title or the triggering run is interpolated into a script. workflow_run workflows execute from the DEFAULT branch,
+# so this reporter has no effect until it is merged to main. A duplicate callback for a run whose notify job already
+# reported is harmless: the idempotency key (request_id:run_id:run_attempt) is identical.
+on:
+  workflow_run:
+    workflows: ["render"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'workflow_dispatch' && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'startup_failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Report ended run to n8n callback
+        env:
+          RUN_TITLE: ${{ github.event.workflow_run.display_title }}
+          TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
+          TARGET_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CALLBACK_SOURCE: reporter
+          RENDER_RESULT: ${{ github.event.workflow_run.conclusion == 'cancelled' && 'cancelled' || 'failure' }}
+          N8N_CALLBACK_URL: ${{ secrets.N8N_CALLBACK_URL }}
+          N8N_CALLBACK_TOKEN: ${{ secrets.N8N_CALLBACK_TOKEN }}
+        run: python3 -m renderer.notify

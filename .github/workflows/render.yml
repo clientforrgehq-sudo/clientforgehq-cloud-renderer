@@ -1,0 +1,78 @@
+name: render
+run-name: render ${{ inputs.request_id }}
+
+# Only trigger: a manual / n8n workflow_dispatch. No pull_request, push, schedule or webhook triggers.
+# Inputs are PUBLIC (visible on the run page), so they carry only opaque IDs. The render spec
+# (scenes, headlines, subtitles, asset IDs, provenance) lives in private Google Drive.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Correlation ID, 16-64 chars of A-Z a-z 0-9 _ - (use >=16 random hex chars)."
+        required: true
+        type: string
+      spec_file_id:
+        description: "Google Drive file ID of the private render spec JSON (non-secret)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Concurrency is per request_id. It stops two runs of the SAME request from rendering at once (they would race on the
+# Drive output names) and keeps different requests from replacing each other. It does NOT make queueing lossless:
+# GitHub keeps one pending run per group, so a THIRD dispatch of the same request_id cancels the pending second run,
+# which ends "cancelled" without starting any job - the notify job below never runs for it. That case is reported by
+# render-cancelled.yml (a workflow_run reporter that only takes effect from the default branch) and by the n8n watchdog,
+# and the dispatcher must dispatch each request_id at most once. Parallelism across requests is bounded by runner limits.
+concurrency:
+  group: render-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    # Reruns are rejected: a rerun never produces output.
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      output_file_id: ${{ steps.render.outputs.output_file_id }}
+      reason: ${{ steps.render.outputs.reason }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg and fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Validate, render, QC, upload to private Drive
+        id: render
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          SPEC_FILE_ID: ${{ inputs.spec_file_id }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_OUTPUT_FOLDER_ID: ${{ secrets.GDRIVE_OUTPUT_FOLDER_ID }}
+          GDRIVE_INPUT_FOLDER_ID: ${{ secrets.GDRIVE_INPUT_FOLDER_ID }}
+        run: python3 -m renderer.main
+
+  notify:
+    needs: render
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Report outcome to n8n callback
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          RENDER_RESULT: ${{ needs.render.result }}
+          OUTPUT_FILE_ID: ${{ needs.render.outputs.output_file_id }}
+          REASON: ${{ needs.render.outputs.reason }}
+          N8N_CALLBACK_URL: ${{ secrets.N8N_CALLBACK_URL }}
+          N8N_CALLBACK_TOKEN: ${{ secrets.N8N_CALLBACK_TOKEN }}
+        run: python3 -m renderer.notify
