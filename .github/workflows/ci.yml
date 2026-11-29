@@ -25,3 +25,27 @@ jobs:
         run: python3 -m venv .venv && .venv/bin/pip install --quiet -r requirements-dev.txt
       - name: Run tests
         run: .venv/bin/python -m pytest -q
+
+  # Secretless check that the hash-locked TTS dependencies install on the runner image and are complete (no model download,
+  # no Drive access, no synthesis). Uses exactly the install command of tts.yml.
+  tts-deps:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install hash-locked TTS dependencies (same command as tts.yml)
+        run: |
+          python3 -m venv .venv-tts
+          .venv-tts/bin/pip install --quiet --require-hashes --no-deps --only-binary=:all: -r requirements-tts.txt
+      - name: Check the dependency set is complete and importable
+        run: |
+          .venv-tts/bin/pip check
+          .venv-tts/bin/python -c "import numpy, onnxruntime, phonemizer, espeakng_loader, kokoro_onnx; print('imports ok')"
+      - name: Test the dependency-install dry run
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet -r requirements-dev.txt
+          RUN_TTS_DEPS_INSTALL=1 .venv/bin/python -m pytest -q tests/test_tts_deps.py
