@@ -1,4 +1,7 @@
-"""notify job: POST the TTS outcome to the existing n8n callback webhook (same Header Auth and idempotency convention).
+"""notify job: POST the TTS outcome to the dedicated n8n TTS callback webhook (same Header Auth and idempotency convention).
+
+Secrets: N8N_TTS_CALLBACK_URL and N8N_TTS_CALLBACK_TOKEN. The render callback secrets (N8N_CALLBACK_*) are never read here: the TTS payload
+differs from the render contract, so it must reach its own receiver.
 
 Reuses renderer.notify.post (retries, backoff, no redirects, X-CFHQ-Idempotency-Key = request_id:run_id:run_attempt).
 Payload (exactly these fields, always present): request_id, run_id, run_attempt, conclusion, reason, output_file_id,
@@ -33,6 +36,8 @@ def build_payload(env) -> dict:
     conclusion = result
     if result == "success" and (not out_id or not man_id or reason != "ok"):
         conclusion, reason = "failure", "unexpected"  # success must carry a verified MP3 and QC manifest
+    elif result != "success" and reason == "ok":
+        reason = "unexpected"  # "ok" is reserved for a verified success
     request_id = env.get("REQUEST_ID", "")
     if not ID_RE.match(request_id):
         raise ValueError("REQUEST_ID invalid")
@@ -43,9 +48,10 @@ def build_payload(env) -> dict:
 
 
 def main(env=os.environ, poster=post) -> int:
-    url, token = env.get("N8N_CALLBACK_URL", ""), env.get("N8N_CALLBACK_TOKEN", "")
+    url, token = env.get("N8N_TTS_CALLBACK_URL", ""), env.get("N8N_TTS_CALLBACK_TOKEN", "")
     if not url or len(token) < 20:
-        print("ERROR: callback secrets are not configured; the watchdog is the only backstop", file=sys.stderr)
+        print("ERROR: TTS callback secrets (N8N_TTS_CALLBACK_URL / N8N_TTS_CALLBACK_TOKEN) are not configured; the watchdog is the only backstop",
+              file=sys.stderr)
         return 1
     if env.get("GITHUB_ACTIONS") == "true":
         print(f"::add-mask::{token}")
