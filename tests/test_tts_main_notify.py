@@ -142,25 +142,25 @@ def test_invalid_inputs_are_rejected(bad):
 
 
 def test_payload_never_contains_script_or_secrets():
-    blob = json.dumps(tnotify.build_payload({**E2, "N8N_CALLBACK_TOKEN": "tok" * 10}))
+    blob = json.dumps(tnotify.build_payload({**E2, "N8N_TTS_CALLBACK_TOKEN": "tok" * 10}))
     assert "tok" not in blob and "script" not in blob.lower()
 
 
 def test_main_fails_visibly_without_callback_secrets(capsys):
     assert tnotify.main({**E2}) == 1 and "not configured" in capsys.readouterr().err
-    assert tnotify.main({**E2, "N8N_CALLBACK_URL": "https://n8n.example/hook", "N8N_CALLBACK_TOKEN": "short"}) == 1
+    assert tnotify.main({**E2, "N8N_TTS_CALLBACK_URL": "https://n8n.example/hook", "N8N_TTS_CALLBACK_TOKEN": "short"}) == 1
 
 
 def test_main_posts_payload_once_and_reports_delivery(capsys):
     sent = []
-    e = {**E2, "N8N_CALLBACK_URL": "https://n8n.example/hook", "N8N_CALLBACK_TOKEN": "t" * 24}
+    e = {**E2, "N8N_TTS_CALLBACK_URL": "https://n8n.example/hook", "N8N_TTS_CALLBACK_TOKEN": "t" * 24}
     assert tnotify.main(e, poster=lambda url, tok, payload: sent.append((url, tok, payload))) == 0
     assert len(sent) == 1 and sent[0][2]["conclusion"] == "success" and "Callback delivered" in capsys.readouterr().out
 
 
 def test_main_returns_1_when_delivery_fails():
     def boom(*a): raise RuntimeError("callback delivery failed (500)")
-    e = {**E2, "N8N_CALLBACK_URL": "https://n8n.example/hook", "N8N_CALLBACK_TOKEN": "t" * 24}
+    e = {**E2, "N8N_TTS_CALLBACK_URL": "https://n8n.example/hook", "N8N_TTS_CALLBACK_TOKEN": "t" * 24}
     assert tnotify.main(e, poster=boom) == 1
 
 
