@@ -14,16 +14,27 @@ from .profiles import PROFILES
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}\Z")
 KEYS = {"schema_version", "request_id", "approved_for_tts", "voice_profile", "output_format", "script"}
 OUTPUT_FORMATS = {"mp3"}
-MAX_SCRIPT_CHARS = 1200
-MAX_SCRIPT_WORDS = 220
+MAX_SCRIPT_CHARS = 900
+MAX_SCRIPT_WORDS = 140
 MIN_SCRIPT_CHARS = 5
+# Estimated speaking time, checked BEFORE any model download or synthesis. Deliberately pessimistic (150 words/min, 15 chars/s)
+# and kept below the 60 s audio QC ceiling (tts.audio.MAX_DURATION_S) so an over-long script fails fast instead of after synthesis.
+WORDS_PER_SECOND = 2.5
+CHARS_PER_SECOND = 15.0
+MAX_ESTIMATED_S = 58.0
 # control characters (newline, tab and carriage return are allowed as whitespace), braces, backslash, angle brackets, backticks
 FORBIDDEN_RE = re.compile(r"[{}\\<>`\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 PLACEHOLDER_RE = re.compile(r"\{\{|\}\}|\bTODO\b|\bTBD\b|PLACEHOLDER|lorem ipsum|\bXXX+\b|\[[A-Z_ ]{3,}\]", re.I)
 URL_RE = re.compile(r"://|\bwww\.", re.I)
 
 
-def validate_script(script) -> str:
+def estimate_duration_s(script: str, speed: float = 1.0) -> float:
+    """Pessimistic speaking-time estimate in seconds for a script at a profile's pace multiplier."""
+    text = script.strip()
+    return round(max(len(text.split()) / WORDS_PER_SECOND, len(text) / CHARS_PER_SECOND) / speed, 1)
+
+
+def validate_script(script, speed: float = 1.0) -> str:
     if not isinstance(script, str):
         raise SpecError("script must be a string", "script_invalid")
     text = script.strip()
@@ -39,6 +50,8 @@ def validate_script(script) -> str:
         raise SpecError("script must not contain URLs", "script_invalid")
     if not re.search(r"[A-Za-z]", text):
         raise SpecError("script has no letters", "script_invalid")
+    if estimate_duration_s(text, speed) > MAX_ESTIMATED_S:
+        raise SpecError(f"script is estimated to run longer than {MAX_ESTIMATED_S:.0f} seconds", "script_invalid")
     return text
 
 
@@ -69,4 +82,4 @@ def validate_spec(spec, request_id: str) -> dict:
     if not isinstance(fmt, str) or fmt not in OUTPUT_FORMATS:
         raise SpecError("output_format is not allowed")
     return {"schema_version": 1, "request_id": rid, "voice_profile": vp, "output_format": fmt,
-            "script": validate_script(spec["script"])}
+            "script": validate_script(spec["script"], PROFILES[vp].speed)}
