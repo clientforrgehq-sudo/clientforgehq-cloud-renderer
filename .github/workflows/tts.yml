@@ -1,0 +1,83 @@
+name: tts
+run-name: tts ${{ inputs.request_id }}
+
+# Only trigger: a manual / n8n workflow_dispatch. No pull_request, push, schedule or webhook triggers.
+# Inputs are PUBLIC (visible on the run page), so they carry only opaque IDs. The script, voice profile and every other
+# piece of content live in the private Google Drive TTS spec; nothing from it is ever passed through inputs or logs.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Correlation ID, 16-64 chars of A-Z a-z 0-9 _ - (use >=16 random hex chars)."
+        required: true
+        type: string
+      spec_file_id:
+        description: "Google Drive file ID of the private TTS spec JSON (non-secret)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Per-request concurrency (same convention as render.yml): the same request never runs twice at once and different
+# requests never replace each other. Not lossless: a THIRD dispatch of one request_id cancels the pending second run
+# before any job starts, so the dispatcher must dispatch each request_id at most once. There is no tts reporter workflow
+# yet; the n8n watchdog is the backstop for runs cancelled while queued.
+concurrency:
+  group: tts-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+jobs:
+  tts:
+    # Reruns are rejected: a rerun never produces output.
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    runs-on: ubuntu-24.04   # standard GitHub-hosted CPU runner only: no GPU, no larger runners
+    timeout-minutes: 20
+    outputs:
+      output_file_id: ${{ steps.tts.outputs.output_file_id }}
+      qc_manifest_file_id: ${{ steps.tts.outputs.qc_manifest_file_id }}
+      reason: ${{ steps.tts.outputs.reason }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
+      - name: Install pinned TTS dependencies (hash-checked)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --require-hashes --no-deps --only-binary=:all: -r requirements-tts.txt
+
+      - name: Validate spec, synthesize with Kokoro, QC, upload to private Drive
+        id: tts
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          SPEC_FILE_ID: ${{ inputs.spec_file_id }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_OUTPUT_FOLDER_ID: ${{ secrets.GDRIVE_OUTPUT_FOLDER_ID }}
+          GDRIVE_INPUT_FOLDER_ID: ${{ secrets.GDRIVE_INPUT_FOLDER_ID }}
+        run: .venv/bin/python -m tts.main
+
+  notify:
+    needs: tts
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Report outcome to n8n callback
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          TTS_RESULT: ${{ needs.tts.result }}
+          OUTPUT_FILE_ID: ${{ needs.tts.outputs.output_file_id }}
+          QC_MANIFEST_FILE_ID: ${{ needs.tts.outputs.qc_manifest_file_id }}
+          REASON: ${{ needs.tts.outputs.reason }}
+          N8N_TTS_CALLBACK_URL: ${{ secrets.N8N_TTS_CALLBACK_URL }}
+          N8N_TTS_CALLBACK_TOKEN: ${{ secrets.N8N_TTS_CALLBACK_TOKEN }}
+        run: python3 -m tts.notify

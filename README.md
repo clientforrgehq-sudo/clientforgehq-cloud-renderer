@@ -45,3 +45,7 @@ Spec-driven multi-scene renderer, private-Drive delivery and authenticated callb
 - Concurrency is per `request_id`, so different requests never replace each other. It is not lossless: a third dispatch of the same `request_id` cancels the pending second run before any job starts. Such cancelled-while-queued runs (and startup failures) are reported by `render-cancelled.yml` (a `workflow_run` reporter that works only from `main`), and the n8n watchdog must reconcile anything still non-terminal; the dispatcher must dispatch each `request_id` at most once. A duplicate dispatch of an already-rendered `request_id` reuses the first output (`<request_id>.mp4`); a changed spec needs a new `request_id`.
 The callback is retried 5 times with capped backoff (honours Retry-After). Its payload is request_id, run_id, run_attempt, conclusion, reason, source (notify = in-run job, reporter = render-cancelled.yml), output_file_id, ts; the X-CFHQ-Idempotency-Key is request_id:run_id:run_attempt (source is not part of it, so both reporters of one run collapse). The receiver must never let a stale, duplicate, out-of-order or untracked-run callback change a terminal state: see the callback contract in docs/ARCHITECTURE.md. If delivery still fails the notify job fails visibly.
 - Drive reads are limited to the input folder (`asset_forbidden` otherwise) and to a 400 MB total download budget per render.
+
+## Cloud TTS worker
+
+A separate `tts.yml` workflow produces approved voiceovers with Kokoro on a hosted runner. See [docs/TTS.md](docs/TTS.md).

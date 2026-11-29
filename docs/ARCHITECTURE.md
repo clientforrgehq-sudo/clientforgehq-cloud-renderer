@@ -103,3 +103,7 @@ Out-of-order and stale handling:
 - A reporter callback (cancelled) that arrives after a notify callback, or the reverse, is a duplicate of the same run (same key) and changes nothing.
 - A callback for a run the row does not track is informational, including a cancelled report for a replaced pending run.
 - Watchdog: for a non-terminal row past its deadline, GET the tracked run; if completed, map success to succeeded only when the output exists in Drive, failure to failed, cancelled to cancelled, a timed-out run to timed_out; apply only if the row is still non-terminal and the run id is the tracked one. A run still queued or in progress past the hard limit is alerted, never auto-cancelled.
+
+## TTS worker
+
+The TTS worker (`tts/`, `.github/workflows/tts.yml`) reuses the Drive client and callback transport; its payload differs from the render contract. See [TTS.md](TTS.md).
