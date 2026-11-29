@@ -21,7 +21,9 @@ Spec (`schema_version` 1, exactly these keys, unknown keys rejected):
 ```
 
 Validation order: shape, schema version, request-id match, `approved_for_tts is True`, profile allow-list, format allow-list
-(`mp3` only), script (5-1200 chars, <=220 words, no placeholders/URLs/markup characters). Errors never echo script text.
+(`mp3` only), script (5-900 chars, <=140 words, estimated speaking time <=58 s at the profile's pace, no placeholders/URLs/markup characters).
+The duration estimate (pessimistic: 150 words/min and 15 chars/s, divided by the profile speed) runs before any model download or
+synthesis, so an over-long script fails fast with `script_invalid` instead of after synthesis. Errors never echo script text.
 Raw Kokoro voice IDs, speeds or any model parameter cannot be supplied; the profile name maps to a fixed voice and speed.
 The worker never rewrites the script.
 
@@ -41,7 +43,8 @@ mapping is treated as approved; changing it is a one-line edit in `tts/profiles.
 ## Engine
 
 `kokoro-onnx==0.6.1` + `onnxruntime` (CPU) + `numpy`; no torch. Dependencies are hash-locked in `requirements-tts.txt` and
-installed with `pip --require-hashes`. Model files come from the pinned `thewh1teagle/kokoro-onnx` release `model-files-v1.0`
+installed with `pip install --require-hashes --no-deps --only-binary=:all:` (wheels only; the lock is the complete tree). The
+secretless `tts-deps` job in `ci.yml` runs the same command, `pip check` and an import check on every push. Model files come from the pinned `thewh1teagle/kokoro-onnx` release `model-files-v1.0`
 and are verified by SHA-256 and size before use (HTTPS, GitHub hosts only, redirects re-checked):
 
 - `kokoro-v1.0.onnx` 325,532,387 B, `7d5df8ec...a6c5`
@@ -67,17 +70,37 @@ Uploaded to the private **output** folder with the shared verified-upload path (
    sample rate, channels, LUFS, true peak, silence data, `qc_result`, `failure_reason`, script SHA-256 and counts - never the script).
 2. `<request_id>.mp3` - uploaded **last**, so its existence implies QC passed and the manifest exists.
 
-Re-dispatching the same `request_id` reuses a verified existing pair without synthesizing again. Success is only reported when
-both files are uploaded and verified.
+Re-dispatching the same `request_id` reuses a verified existing pair without synthesizing again. The reused output always belongs to
+the FIRST script: a changed script needs a NEW `request_id` (the worker never overwrites, and the shared Drive client cannot read
+outputs back from the private output folder to compare scripts; the manifest keeps the first script's SHA-256 for audit). Specs are
+validated first, so an invalid or unapproved changed spec never reuses an output. Success is only reported when both files are
+uploaded and verified.
 
 ## Callback
 
-Same transport and idempotency key (`request_id:run_id:run_attempt`) as the render callback via `renderer.notify.post`.
-Payload is exactly: `request_id, run_id, run_attempt, conclusion, reason, output_file_id, qc_manifest_file_id`.
+Dedicated n8n **TTS** webhook, separate from the render callback. Repository secrets: `N8N_TTS_CALLBACK_URL` (https only) and
+`N8N_TTS_CALLBACK_TOKEN` (>=20 chars). The render secrets (`N8N_CALLBACK_*`) are never read by the TTS worker, and there is no
+fallback to them. Transport and idempotency key (`request_id:run_id:run_attempt`) are the same as the render callback via
+`renderer.notify.post` (Header Auth `X-CFHQ-Token`, header `X-CFHQ-Idempotency-Key`, 5 attempts, no redirects, 4xx not retried).
 
-Differences from the render payload (receiver compatibility must be confirmed before activating any n8n flow): no `source`/`ts`
-fields, an extra `qc_manifest_file_id`, and a TTS-specific `reason` set (see `tts/errors.py`). A `success` without both IDs and
-reason `ok` is downgraded to `failure/unexpected`. Missing callback secrets fail the notify job visibly.
+Payload (all fields always present): `request_id, run_id, run_attempt, conclusion, reason, output_file_id, qc_manifest_file_id`.
+It differs from the render payload (no `source`/`ts`, extra `qc_manifest_file_id`, TTS-specific `reason` values), which is why it
+needs its own receiver. A `success` without both IDs and reason `ok` is downgraded to `failure/unexpected`, and a non-success
+never carries reason `ok`. Missing callback secrets fail the notify job visibly.
+
+### Receiver contract (to build in n8n; reference implementation in `tests/test_tts_callback_contract.py`)
+
+1. Bad or missing `X-CFHQ-Token`: 401, no state change.
+2. Not exactly the seven fields, wrong types, `request_id` not matching `^[A-Za-z0-9_-]{16,64}$`, `conclusion` outside
+   `success|failure|cancelled|skipped`, `reason` outside the TTS enum (`tts/errors.py`), success without both file IDs or without
+   reason `ok`, a non-success carrying file IDs or reason `ok`, or an idempotency header that differs from
+   `request_id:run_id:run_attempt`: 400, no state change.
+3. Then the same state machine as the render callback (docs/ARCHITECTURE.md): duplicate key -> 200 no change; untracked
+   `request_id` -> 200 alert only; `run_attempt != 1` -> ignore; terminal rows are final; a different `run_id` than the tracked
+   one is informational.
+4. Verify with `GET /actions/runs/{run_id}`: event `workflow_dispatch`, workflow `tts.yml`, display title `tts <request_id>`
+   (the run-name of `tts.yml`). The render receiver checks `render <request_id>` and must not be reused for TTS.
+5. Success also requires both IDs; confirm the MP3 exists in the private output folder before notifying anyone.
 
 ## Security properties
 
@@ -96,6 +119,6 @@ run** (see the PR); expected ~2-3 billed minutes per short voiceover.
 
 - Voice mapping is provisional until audited by ear.
 - No separate reporter for runs cancelled while queued (the n8n watchdog is the backstop).
-- Callback schema differs from render (above); n8n receiver is untested here.
+- The n8n TTS receiver is specified above but not built or tested; no n8n flow is activated by this PR.
 - English (`en-us`) only.
 - GPL phonemizer/espeak-ng note above.
