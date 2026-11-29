@@ -2,9 +2,10 @@ import copy
 
 import pytest
 
-from tts import profiles
+from tts import audio, profiles
 from tts.errors import SpecError
-from tts.spec import MAX_SCRIPT_CHARS, validate_script, validate_spec
+from tts.spec import (MAX_ESTIMATED_S, MAX_SCRIPT_CHARS, MAX_SCRIPT_WORDS, estimate_duration_s, validate_script,
+                      validate_spec)
 
 from .tts_helpers import REQ, SCRIPT, good_spec
 
@@ -72,7 +73,7 @@ def test_output_format_allow_list(fmt):
 
 
 @pytest.mark.parametrize("script", [
-    "", "   ", "ab", "x" * (MAX_SCRIPT_CHARS + 1), " ".join(["word"] * 230), "Hello {name} there friend", "back\\slash text here",
+    "", "   ", "ab", "x" * (MAX_SCRIPT_CHARS + 1), " ".join(["word"] * (MAX_SCRIPT_WORDS + 1)), "Hello {name} there friend", "back\\slash text here",
     "say <b>this</b> now", "hello \x00 world there", "TODO write this script", "{{hook}} and more words", "lorem ipsum dolor sit",
     "visit https://example.com today", "go to www.example.com now", "12345 67890 !!!!", 123, None, ["a"], "tick `cmd` here",
 ])
@@ -90,4 +91,48 @@ def test_script_text_never_appears_in_errors():
 def test_boundary_lengths_and_whitespace_allowed():
     assert validate_script("Hello there friend.\nSecond line\twith tab.")
     assert validate_script("a" * 4 + "b")  # exactly the minimum
-    assert len(validate_script("word " * 200)) <= MAX_SCRIPT_CHARS
+    assert len(validate_script("word " * 100)) <= MAX_SCRIPT_CHARS
+
+
+# ---- script length limit and estimated duration (checked before any model download or synthesis) -----------------
+LONG_CHARS = " ".join(["abcdefgh"] * 98)   # 98 words / 881 chars: inside both hard caps, estimated at ~58.7 s at speed 1.0
+
+
+def test_limits_are_about_140_words_and_estimate_stays_under_the_qc_ceiling():
+    assert MAX_SCRIPT_WORDS == 140 and MAX_ESTIMATED_S < audio.MAX_DURATION_S
+    assert estimate_duration_s(" ".join(["go"] * MAX_SCRIPT_WORDS)) <= MAX_ESTIMATED_S   # the word cap alone can never exceed it
+
+
+def test_word_cap_boundary():
+    assert validate_script(" ".join(["go"] * MAX_SCRIPT_WORDS))
+    with pytest.raises(SpecError) as e:
+        validate_script(" ".join(["go"] * (MAX_SCRIPT_WORDS + 1)))
+    assert e.value.reason == "script_invalid"
+
+
+def test_estimate_uses_the_slower_of_words_and_characters():
+    assert estimate_duration_s(" ".join(["go"] * 100)) == 40.0                     # word-bound: 100 / 2.5
+    assert estimate_duration_s("a" * 300) == 20.0                                  # char-bound: 300 / 15
+    assert estimate_duration_s(LONG_CHARS) > MAX_ESTIMATED_S
+    assert estimate_duration_s(" ".join(["go"] * 100), speed=1.1) < 40.0           # a faster profile shortens the estimate
+
+
+def test_long_script_is_rejected_by_estimate_without_echoing_it():
+    assert len(LONG_CHARS) <= MAX_SCRIPT_CHARS and len(LONG_CHARS.split()) <= MAX_SCRIPT_WORDS
+    assert reason(good_spec(script=LONG_CHARS)) == "script_invalid"
+    with pytest.raises(SpecError) as e:
+        validate_spec(good_spec(script=LONG_CHARS), REQ)
+    assert "abcdefgh" not in str(e.value)
+
+
+def test_estimate_respects_the_profile_speed():
+    # same script: too long at 1.0x (warm_professional), acceptable at 1.1x (natural_american)
+    assert reason(good_spec(script=LONG_CHARS, voice_profile="warm_professional")) == "script_invalid"
+    assert validate_spec(good_spec(script=LONG_CHARS, voice_profile="natural_american"), REQ)["script"] == LONG_CHARS
+
+
+@pytest.mark.parametrize("name", sorted(profiles.PROFILES))
+def test_a_maximum_allowed_script_fits_every_profile(name):
+    script = " ".join(["go"] * MAX_SCRIPT_WORDS)
+    assert estimate_duration_s(script, profiles.get(name).speed) <= MAX_ESTIMATED_S
+    assert validate_spec(good_spec(script=script, voice_profile=name), REQ)["voice_profile"] == name
